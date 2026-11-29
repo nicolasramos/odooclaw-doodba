@@ -153,6 +153,76 @@ class TestOdooClawChange(TransactionCase):
         self.assertIn('sale.order.line.x_missing_line_field', message)
         self.assertNotIn('sale.order.product_id', message)
 
+    def test_position_marker_validates_inserted_fields_against_the_view_model(self):
+        # The auto placement of a new field builds exactly this arch: the
+        # anchor is a many2one, so following the relation used to check the
+        # inserted field against the comodel and reject a valid view.
+        field_change = self._change('field', {
+            'model': 'sale.order',
+            'name': 'x_evo_customer_note',
+            'ttype': 'char',
+            'field_description': 'Evo customer note',
+            'help': 'Nota de cliente creada por la evolucion.',
+        })
+        field_change.action_validate()
+        field_change.action_apply()
+        arch = (
+            '<data><field name="partner_id" position="after">'
+            '<field name="x_evo_customer_note"/></field></data>'
+        )
+        field_change._check_view_fields({'model': 'sale.order', 'arch': arch})
+        self.assertIn('x_evo_customer_note', self.env['sale.order']._fields)
+
+    def test_position_marker_on_plain_field_ignores_its_children(self):
+        change = self._view_change(
+            '<data><field name="name" position="after">'
+            '<field name="x_not_a_data_field"/></field></data>'
+        )
+        change._check_view_fields({
+            'model': 'sale.order',
+            'arch': (
+                '<data><field name="name" position="after">'
+                '<field name="x_not_a_data_field"/></field></data>'
+            ),
+        })
+
+    def test_unknown_field_inside_position_marker_is_rejected(self):
+        change = self._view_change('<data/>')
+        arch = (
+            '<data><field name="partner_id" position="after">'
+            '<field name="x_missing_after"/></field></data>'
+        )
+        with self.assertRaises(UserError) as caught:
+            change._check_view_fields({'model': 'sale.order', 'arch': arch})
+        message = str(caught.exception)
+        self.assertIn('sale.order.x_missing_after', message)
+        self.assertNotIn('sale.order.partner_id', message)
+
+    def test_position_marker_with_subview_validates_against_the_comodel(self):
+        change = self._view_change('<data/>')
+        good = (
+            '<data><field name="order_line" position="after"><tree>'
+            '<field name="product_id"/></tree></field></data>'
+        )
+        change._check_view_fields({'model': 'sale.order', 'arch': good})
+        bad = (
+            '<data><field name="order_line" position="after"><tree>'
+            '<field name="x_missing_line_field"/></tree></field></data>'
+        )
+        with self.assertRaises(UserError) as caught:
+            change._check_view_fields({'model': 'sale.order', 'arch': bad})
+        message = str(caught.exception)
+        self.assertIn('sale.order.line.x_missing_line_field', message)
+        inside = (
+            '<data><field name="order_line" position="inside">'
+            '<field name="x_missing_inside"/></field></data>'
+        )
+        with self.assertRaises(UserError) as caught:
+            change._check_view_fields({'model': 'sale.order', 'arch': inside})
+        self.assertIn(
+            'sale.order.line.x_missing_inside', str(caught.exception)
+        )
+
     def test_action_cycle(self):
         change = self._change('action', {
             'model': 'res.partner',
