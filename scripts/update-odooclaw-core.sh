@@ -70,11 +70,39 @@ if path.exists():
 PY
 ' -- "$SPLIT_BRANCH"
 
-git subtree pull \
-  --prefix="$PREFIX" \
-  . "$SPLIT_BRANCH" \
-  --squash \
-  -m "chore: update OdooClaw core subtree"
+# Vendor the sanitized split without `git subtree pull`. Subtree needs the
+# split object recorded by the previous update, and a fresh clone does not
+# carry it, so the pull aborts with "could not rev-parse split hash". The
+# steps below reproduce the same content deterministically:
+#   1. remove the tracked files of the current prefix from disk (except the
+#      project-local config), so upstream deletions are reflected;
+#   2. extract the sanitized split over it;
+#   3. stage, and commit only when something actually changed.
+UPSTREAM_SHORT="$(git rev-parse --short "$REMOTE_NAME/$REMOTE_BRANCH")"
+SPLIT_TMP="$(mktemp -d)"
+git archive "$SPLIT_BRANCH" | tar -x -C "$SPLIT_TMP"
+
+git ls-tree -r --name-only HEAD -- "$PREFIX" | while IFS= read -r tracked; do
+  case "$tracked" in
+    "$PREFIX/config/config.json") continue ;;
+  esac
+  rm -f "$tracked"
+done
+
+mkdir -p "$PREFIX"
+cp -R "$SPLIT_TMP/." "$PREFIX/"
+rm -rf "$SPLIT_TMP"
+
+git -c core.fileMode=false add -A "$PREFIX"
+
+if git diff --cached --quiet; then
+  echo "OdooClaw core already matches $REMOTE_BRANCH ($UPSTREAM_SHORT); nothing to commit."
+  exit 0
+fi
+
+git commit -q \
+  -m "chore: update OdooClaw core subtree" \
+  -m "Upstream: $REMOTE_NAME/$REMOTE_BRANCH $UPSTREAM_SHORT"
 
 cat <<MSG
 

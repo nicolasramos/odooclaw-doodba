@@ -23,11 +23,16 @@ This repository keeps two upstreams aligned:
    git diff --stat origin/18.0...HEAD
    ```
 
-## Why subtree, not submodule
+## Why a vendored copy, not a submodule
 
-`odooclaw/` is a `git subtree` because the Doodba deployment should stay self-contained.
-That avoids fragile clone flows where Docker, CI, or a teammate forgets to initialize
-submodules.
+`odooclaw/` is a vendored copy of the upstream `odooclaw/` directory, refreshed by the
+script. The Doodba deployment stays self-contained: Docker, CI, or a teammate never
+has to initialize submodules.
+
+The script does not use `git subtree pull`. Subtree needs the split object recorded by
+the previous update, and a fresh clone does not carry it, so the pull aborts with
+`could not rev-parse split hash`. The script instead extracts the sanitized split over
+the prefix and commits only when the content changes.
 
 ## Sanitized vendoring
 
