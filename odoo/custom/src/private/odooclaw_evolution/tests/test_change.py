@@ -1,5 +1,6 @@
 import ast
 import json
+from unittest import mock
 
 from odoo.exceptions import UserError, ValidationError
 from odoo.tests.common import TransactionCase
@@ -69,6 +70,88 @@ class TestOdooClawChange(TransactionCase):
 
         view_change.action_rollback()
         self.assertFalse(view.exists())
+
+    def _view_change(self, arch, name='res.partner.evo.atomic.view'):
+        return self._change('view', {
+            'model': 'res.partner',
+            'inherit_xmlid': 'base.view_partner_form',
+            'name': name,
+            'arch': arch,
+        })
+
+    def test_view_with_unknown_field_creates_no_view(self):
+        change = self._view_change(
+            '<data><xpath expr="//field[@name=\'comment\']" position="after">'
+            '<field name="coment"/></xpath></data>'
+        )
+        change.action_validate()
+        views_before = self.env['ir.ui.view'].search_count([])
+        # assertRaises rolls its savepoint back, which would hide the state the
+        # failed apply leaves in the ledger; catch the error to inspect it.
+        message = ''
+        try:
+            change.action_apply()
+        except UserError as error:
+            message = str(error)
+        else:
+            self.fail('an arch with an unknown field must not be applied')
+        self.assertIn('res.partner.coment', message)
+        self.assertIn('comment', message)
+        self.assertEqual(change.status, 'failed')
+        self.assertIn('res.partner.coment', change.note)
+        self.assertFalse(
+            self.env['ir.ui.view'].search(
+                [('name', '=', 'res.partner.evo.atomic.view')]
+            )
+        )
+        self.assertEqual(self.env['ir.ui.view'].search_count([]), views_before)
+
+    def test_view_failure_after_creation_removes_the_created_view(self):
+        change = self._view_change(
+            '<data><xpath expr="//field[@name=\'comment\']" position="after">'
+            '<div name="evo_atomic">EVO</div></xpath></data>'
+        )
+        change.action_validate()
+        original = type(change)._apply_payload
+
+        def apply_then_fail(record, payload, created_views=None):
+            original(record, payload, created_views)
+            raise RuntimeError('simulated failure after the view was created')
+
+        views_before = self.env['ir.ui.view'].search_count([])
+        with mock.patch.object(type(change), '_apply_payload', apply_then_fail):
+            try:
+                change.action_apply()
+            except RuntimeError as error:
+                self.assertIn('simulated failure', str(error))
+            else:
+                self.fail('the simulated failure must abort the apply')
+        self.assertEqual(self.env['ir.ui.view'].search_count([]), views_before)
+        self.assertFalse(
+            self.env['ir.ui.view'].search(
+                [('name', '=', 'res.partner.evo.atomic.view')]
+            )
+        )
+        self.assertEqual(change.status, 'failed')
+        self.assertIn('simulated failure', change.note)
+
+    def test_view_fields_inside_x2many_subview_use_the_comodel(self):
+        good = (
+            '<data><field name="order_line"><tree>'
+            '<field name="product_id"/></tree></field></data>'
+        )
+        change = self._view_change(good)
+        change._check_view_fields({'model': 'sale.order', 'arch': good})
+        bad = (
+            '<data><field name="order_line"><tree>'
+            '<field name="product_id"/><field name="x_missing_line_field"/>'
+            '</tree></field></data>'
+        )
+        with self.assertRaises(UserError) as caught:
+            change._check_view_fields({'model': 'sale.order', 'arch': bad})
+        message = str(caught.exception)
+        self.assertIn('sale.order.line.x_missing_line_field', message)
+        self.assertNotIn('sale.order.product_id', message)
 
     def test_action_cycle(self):
         change = self._change('action', {
