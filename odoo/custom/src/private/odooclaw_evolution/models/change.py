@@ -1,4 +1,5 @@
 import ast
+import difflib
 import pprint
 import hashlib
 import json
@@ -454,25 +455,64 @@ class OdooClawChange(models.Model):
             if change.status != 'validated':
                 raise UserError(_('Only validated changes can be applied.'))
             payload = change._parse_payload()
-            change._validate_payload(payload)
-            snapshot = change._apply_payload(payload)
-            vals = {
-                'status': 'applied',
-                'applied_at': fields.Datetime.now(),
-            }
-            if change.kind == 'module':
-                # The generated module lives on the container filesystem, which
-                # a fresh deploy replaces. When a bot repository is configured,
-                # the module goes there too: same record, durable copy.
-                commit = change._push_module_to_repo(
-                    snapshot.get('module'), snapshot.get('path')
-                )
-                if commit:
-                    snapshot['repo_commit'] = commit
-                    vals['repo_commit'] = commit
-            vals['snapshot'] = json.dumps(snapshot, default=str)
-            change.write(vals)
+            created_views = []
+            try:
+                change._validate_payload(payload)
+                snapshot = change._apply_payload(payload, created_views)
+                vals = {
+                    'status': 'applied',
+                    'applied_at': fields.Datetime.now(),
+                }
+                if change.kind == 'module':
+                    # The generated module lives on the container filesystem, which
+                    # a fresh deploy replaces. When a bot repository is configured,
+                    # the module goes there too: same record, durable copy.
+                    commit = change._push_module_to_repo(
+                        snapshot.get('module'), snapshot.get('path')
+                    )
+                    if commit:
+                        snapshot['repo_commit'] = commit
+                        vals['repo_commit'] = commit
+                vals['snapshot'] = json.dumps(snapshot, default=str)
+                change.write(vals)
+            except Exception as error:
+                # An apply is all or nothing: a view created before the failure
+                # would stay in the database as an orphan and keep breaking the
+                # model it was never meant to touch.
+                change._discard_created_views(created_views)
+                change._mark_apply_failed(error)
+                raise
         return True
+
+    def _discard_created_views(self, view_ids):
+        """Remove the views an apply created before it failed."""
+        self.ensure_one()
+        ids = [view_id for view_id in view_ids or [] if view_id]
+        if not ids:
+            return
+        views = self.env['ir.ui.view'].sudo().browse(ids).exists()
+        if not views:
+            return
+        try:
+            with self.env.cr.savepoint():
+                views.unlink()
+        except Exception:  # noqa: BLE001 - cleanup must not hide the real error
+            _logger.exception('odooclaw: could not remove the views of a failed apply')
+            return
+        self.env['ir.ui.view'].flush_model()
+        self.env.registry.clear_cache()
+
+    def _mark_apply_failed(self, error):
+        """Leave the change saying why it failed, so the ledger tells the truth."""
+        self.ensure_one()
+        message = str(error) or error.__class__.__name__
+        try:
+            with self.env.cr.savepoint():
+                self.write({'status': 'failed', 'note': message})
+        except Exception:  # noqa: BLE001 - recording why must not mask why
+            _logger.exception(
+                'odooclaw: could not record the apply failure of change %s', self.id
+            )
 
     def _repo_settings(self):
         icp = self.env['ir.config_parameter'].sudo()
@@ -577,12 +617,12 @@ class OdooClawChange(models.Model):
             return match.group(1) or 'OdooClaw', match.group(2)
         return author or 'OdooClaw', 'odooclaw@example.com'
 
-    def _apply_payload(self, payload):
+    def _apply_payload(self, payload, created_views=None):
         self.ensure_one()
         if self.kind == 'field':
             return self._apply_field(payload)
         if self.kind == 'view':
-            return self._apply_view(payload)
+            return self._apply_view(payload, created_views)
         if self.kind == 'action':
             return self._apply_action(payload)
         if self.kind == 'menu':
@@ -621,7 +661,9 @@ class OdooClawChange(models.Model):
                     'value': str(value),
                     'name': str(label),
                 })
-        view = self._place_field_in_form(payload['model'], field, payload.get('insert_after'))
+        view = self._place_field_in_form(
+            payload['model'], field, payload.get('insert_after')
+        )
         return {
             'kind': 'field',
             'field_id': field.id,
@@ -665,39 +707,110 @@ class OdooClawChange(models.Model):
             'priority': 99,
         })
         self.env['ir.ui.view'].flush_model()
-        self.env['ir.ui.view'].clear_caches()
         self.env.registry.clear_cache()
         return new_view
 
-    def _apply_view(self, payload):
+    def _apply_view(self, payload, created_views=None):
+        # The fields are checked before any record exists: Odoo creates a view
+        # whose arch names a missing field without complaining, and the broken
+        # view then breaks the model it is attached to.
+        self._check_view_fields(payload)
         inherit = False
         if payload.get('inherit_xmlid'):
             inherit = self.env.ref(payload['inherit_xmlid']).id
         elif payload.get('inherit_id'):
             inherit = int(payload['inherit_id'])
-        view = self.env['ir.ui.view'].sudo().create({
-            'name': payload.get('name') or 'odooclaw.view',
-            'model': payload['model'],
-            'inherit_id': inherit,
-            'arch': payload['arch'],
-            'priority': int(payload.get('priority') or 99),
-        })
-        self.env['ir.ui.view'].flush_model()
-        self.env['ir.ui.view'].clear_caches()
-        self.env.registry.clear_cache()
-        # A field change auto-places its field after a default anchor. When an
-        # explicit view change places the same field, drop that auto view so
-        # the field is not rendered twice.
-        for field_name in re.findall(r'<field\s+name="(x_[^"]+)"', payload['arch']):
-            auto = self.env['ir.ui.view'].sudo().search([
-                ('name', '=', 'odooclaw.%s.%s' % (payload['model'], field_name)),
-            ], limit=1)
-            if auto:
-                auto.unlink()
-                self.env['ir.ui.view'].flush_model()
-                self.env['ir.ui.view'].clear_caches()
-                self.env.registry.clear_cache()
+        with self.env.cr.savepoint():
+            view = self.env['ir.ui.view'].sudo().create({
+                'name': payload.get('name') or 'odooclaw.view',
+                'model': payload['model'],
+                'inherit_id': inherit,
+                'arch': payload['arch'],
+                'priority': int(payload.get('priority') or 99),
+            })
+            if created_views is not None:
+                created_views.append(view.id)
+            self.env['ir.ui.view'].flush_model()
+            self.env.registry.clear_cache()
+            # A field change auto-places its field after a default anchor. When an
+            # explicit view change places the same field, drop that auto view so
+            # the field is not rendered twice.
+            for field_name in re.findall(r'<field\s+name="(x_[^"]+)"', payload['arch']):
+                auto = self.env['ir.ui.view'].sudo().search([
+                    ('name', '=', 'odooclaw.%s.%s' % (payload['model'], field_name)),
+                ], limit=1)
+                if auto:
+                    auto.unlink()
+                    self.env['ir.ui.view'].flush_model()
+                    self.env.registry.clear_cache()
         return {'kind': 'view', 'view_id': view.id, 'existed': False}
+
+    def _check_view_fields(self, payload):
+        """Refuse an arch that names fields the target model does not have.
+
+        Suggestions come from the model's own field names so the caller can fix
+        the arch without guessing. Runs at apply time, after the fields an
+        earlier change added may already exist.
+        """
+        problems = []
+        self._collect_unknown_view_fields(
+            (payload.get('model') or '').strip(), payload.get('arch'), problems
+        )
+        if not problems:
+            return
+        hints = []
+        for model_name, field_name in problems:
+            available = sorted(self.env[model_name].sudo().fields_get())
+            matches = difflib.get_close_matches(
+                field_name, available, n=3, cutoff=0.5
+            )
+            label = f'{model_name}.{field_name}'
+            if matches:
+                joined = ' or '.join(matches)
+                label = f'{label} (did you mean {joined}?)'
+            hints.append(label)
+        raise UserError(_(
+            'The view arch references fields that do not exist: %(fields)s. '
+            'No view was created.',
+            fields='; '.join(hints),
+        ))
+
+    def _collect_unknown_view_fields(self, model_name, arch, problems):
+        """Walk the arch keeping the model each <field> belongs to.
+
+        Fields inside an x2many subview belong to the comodel, not to the view
+        model, so the walk follows the relation before checking the children.
+        """
+        if not model_name or not arch:
+            raise UserError(_('View payload requires model and arch.'))
+        if model_name not in self.env:
+            raise UserError(_('Unknown model: %s', model_name))
+        try:
+            tree = etree.fromstring(arch)
+        except Exception as error:  # noqa: BLE001
+            raise UserError(_('The view arch is not valid XML: %s', error)) from error
+        self._walk_view_fields(model_name, tree, problems, {})
+
+    def _walk_view_fields(self, model_name, node, problems, infos):
+        info = infos.get(model_name)
+        if info is None:
+            info = infos[model_name] = self.env[model_name].sudo().fields_get()
+        for child in node:
+            if child.tag != 'field':
+                self._walk_view_fields(model_name, child, problems, infos)
+                continue
+            name = child.get('name')
+            if not name:
+                continue
+            meta = info.get(name)
+            if meta is None:
+                problem = (model_name, name)
+                if problem not in problems:
+                    problems.append(problem)
+                continue
+            relation = meta.get('relation')
+            if len(child) and relation and relation in self.env:
+                self._walk_view_fields(relation, child, problems, infos)
 
     def _apply_action(self, payload):
         model = self.env['ir.model'].sudo()._get(payload['model'])
@@ -818,7 +931,6 @@ class OdooClawChange(models.Model):
                 view = self.env['ir.ui.view'].sudo().browse(snapshot['view_id']).exists()
                 if view:
                     view.unlink()
-                self.env['ir.ui.view'].clear_caches()
                 self.env.registry.clear_cache()
             field = self.env['ir.model.fields'].sudo().browse(snapshot['field_id']).exists()
             if field:
@@ -846,7 +958,6 @@ class OdooClawChange(models.Model):
             view = self.env['ir.ui.view'].sudo().browse(snapshot['view_id']).exists()
             if view:
                 view.unlink()
-            self.env['ir.ui.view'].clear_caches()
             self.env.registry.clear_cache()
             return
         if kind == 'action':
