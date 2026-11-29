@@ -791,26 +791,68 @@ class OdooClawChange(models.Model):
             raise UserError(_('The view arch is not valid XML: %s', error)) from error
         self._walk_view_fields(model_name, tree, problems, {})
 
-    def _walk_view_fields(self, model_name, node, problems, infos):
+    # Tags that open a subview for the field that contains them. A <field>
+    # inside one of these belongs to the comodel, never to the view model.
+    SUBVIEW_TAGS = ('tree', 'list', 'form', 'kanban', 'graph', 'pivot',
+                    'calendar', 'activity', 'map', 'gantt', 'cohort')
+
+    def _view_fields_info(self, model_name, infos):
         info = infos.get(model_name)
         if info is None:
             info = infos[model_name] = self.env[model_name].sudo().fields_get()
+        return info
+
+    def _walk_view_fields(self, model_name, node, problems, infos):
+        """Walk a container node, checking every <field> it contains."""
         for child in node:
-            if child.tag != 'field':
-                self._walk_view_fields(model_name, child, problems, infos)
-                continue
-            name = child.get('name')
-            if not name:
-                continue
-            meta = info.get(name)
-            if meta is None:
-                problem = (model_name, name)
-                if problem not in problems:
-                    problems.append(problem)
-                continue
-            relation = meta.get('relation')
-            if len(child) and relation and relation in self.env:
-                self._walk_view_fields(relation, child, problems, infos)
+            self._walk_view_field(model_name, child, problems, infos)
+
+    def _walk_view_field(self, model_name, node, problems, infos):
+        """Check one node of the arch against the model that owns it.
+
+        A field nested in a subview is a field of the comodel. A field that
+        carries a position attribute is an inheritance marker: it names an
+        existing field of the parent view to place content around, so its name
+        is checked against the view model and its children are inserted as
+        siblings of that same model. The single case where a marker targets a
+        comodel is position="inside" on a relational field, because the content
+        then goes into the field itself, which for an x2many is its subview.
+        """
+        if node.tag != 'field':
+            self._walk_view_fields(model_name, node, problems, infos)
+            return
+        name = node.get('name')
+        if not name:
+            return
+        meta = self._view_fields_info(model_name, infos).get(name)
+        if meta is None:
+            problem = (model_name, name)
+            if problem not in problems:
+                problems.append(problem)
+            return
+        if not len(node):
+            return
+        relation = meta.get('relation')
+        follows_relation = bool(relation and relation in self.env)
+        position = node.get('position')
+        if position == 'inside' and follows_relation:
+            self._walk_view_fields(relation, node, problems, infos)
+            return
+        if position:
+            # An anchor on a plain field has no subview, so its children are
+            # not data fields of any model and are not checked. On a relational
+            # anchor they are siblings in the current model, except an explicit
+            # subview container, which targets the comodel.
+            if not follows_relation:
+                return
+            for child in node:
+                if child.tag in self.SUBVIEW_TAGS:
+                    self._walk_view_fields(relation, child, problems, infos)
+                else:
+                    self._walk_view_field(model_name, child, problems, infos)
+            return
+        if follows_relation:
+            self._walk_view_fields(relation, node, problems, infos)
 
     def _apply_action(self, payload):
         model = self.env['ir.model'].sudo()._get(payload['model'])
