@@ -450,19 +450,111 @@ class OdooClawChange(models.Model):
                         field=func.attr, file=rel,
                     ))
 
+    # Snapshot kinds whose artifact is a database record, with the model that
+    # holds it. An applied change is only as true as the record it points at.
+    ARTIFACT_MODELS = {
+        'field': 'ir.model.fields',
+        'view': 'ir.ui.view',
+        'action': 'ir.actions.server',
+        'menu': 'ir.ui.menu',
+    }
+
+    def _missing_artifacts(self, payload=None):
+        """What the ledger promised that the instance no longer has.
+
+        The status of a change is not evidence: a record or a directory can be
+        removed outside the ledger, and then answering "already applied" is a
+        lie. The apply path asks this before trusting the status.
+        """
+        self.ensure_one()
+        snapshot = {}
+        try:
+            snapshot = json.loads(self.snapshot or '{}')
+        except ValueError:
+            snapshot = {}
+        payload = payload or {}
+        kind = snapshot.get('kind') or self.kind
+        if kind == 'module':
+            return self._missing_module_artifact(snapshot, payload)
+        if kind == 'fields':
+            missing = []
+            for item in snapshot.get('fields') or []:
+                if not self.env['ir.model.fields'].sudo().browse(
+                    item.get('field_id') or 0
+                ).exists():
+                    missing.append('field %s' % (item.get('field_id') or '?'))
+            return missing
+        model_name = self.ARTIFACT_MODELS.get(kind)
+        if not model_name:
+            return []
+        record_id = snapshot.get('field_id' if kind == 'field' else '%s_id' % kind)
+        record = self.env[model_name].sudo().browse(record_id or 0).exists()
+        if record:
+            return []
+        return ['%s %s' % (model_name, record_id or '?')]
+
+    def _missing_module_artifact(self, snapshot, payload):
+        """A module is real when its directory is on disk and Odoo has it
+        installed: either half alone survives a redeploy of the other."""
+        self.ensure_one()
+        missing = []
+        module_name = snapshot.get('module') or payload.get('module') or ''
+        if not module_name:
+            return ['module name not recorded']
+        directory = snapshot.get('path') or ''
+        if not directory or not os.path.isdir(directory):
+            missing.append('directory %s' % (directory or module_name))
+        module = self.env['ir.module.module'].sudo().search(
+            [('name', '=', module_name)], limit=1
+        )
+        if not module or module.state != 'installed':
+            missing.append('module %s is not installed' % module_name)
+        return missing
+
     def action_apply(self):
         for change in self:
-            if change.status != 'validated':
+            reapplied = False
+            missing = []
+            if change.status not in ('applied', 'validated'):
                 raise UserError(_('Only validated changes can be applied.'))
             payload = change._parse_payload()
+            if change.status == 'applied':
+                # Verify before believing: a change applied once whose artifact
+                # was deleted afterwards must not keep answering "applied".
+                missing = change._missing_artifacts(payload)
+                if not missing:
+                    continue
+                if not payload:
+                    error = _(
+                        'Artifact missing: %(missing)s. Change %(reference)s is '
+                        'marked applied, the artifact is gone and no payload is '
+                        'stored to apply it again.',
+                        missing='; '.join(missing), reference=change.reference,
+                    )
+                    change._mark_apply_failed(error)
+                    raise UserError(error)
+                _logger.warning(
+                    'odooclaw: reapplying change %s, artifact missing: %s',
+                    change.reference, '; '.join(missing),
+                )
+                reapplied = True
             created_views = []
             try:
-                change._validate_payload(payload)
+                # A field payload is refused by validation as soon as one of
+                # its fields exists, which is what a partial reapply looks
+                # like; the apply path itself skips the fields that survived.
+                if change.kind != 'field' or not reapplied:
+                    change._validate_payload(payload)
                 snapshot = change._apply_payload(payload, created_views)
                 vals = {
                     'status': 'applied',
                     'applied_at': fields.Datetime.now(),
                 }
+                if reapplied:
+                    vals['note'] = _(
+                        'Reapplied: the previous artifact was missing (%s).',
+                        '; '.join(missing),
+                    )
                 if change.kind == 'module':
                     # The generated module lives on the container filesystem, which
                     # a fresh deploy replaces. When a bot repository is configured,
@@ -644,6 +736,20 @@ class OdooClawChange(models.Model):
         return self._apply_single_field(payload)
 
     def _apply_single_field(self, payload):
+        existing = self.env['ir.model.fields'].sudo().search([
+            ('model', '=', payload['model']),
+            ('name', '=', payload['name']),
+        ], limit=1)
+        if existing:
+            # Only reachable on a reapply: validation refuses a new field that
+            # already exists, but a reapplied change must skip what survived
+            # instead of dying on the duplicate.
+            return {
+                'kind': 'field',
+                'field_id': existing.id,
+                'view_id': False,
+                'existed': True,
+            }
         model = self.env['ir.model'].sudo()._get(payload['model'])
         field = self.env['ir.model.fields'].sudo().create({
             'model_id': model.id,
@@ -915,6 +1021,109 @@ class OdooClawChange(models.Model):
                         return parent, addons_dir
         return private, auto_dir or private
 
+    @staticmethod
+    def _read_module_file(full):
+        try:
+            with open(full, 'r', encoding='utf-8') as handle:
+                return handle.read()
+        except (OSError, UnicodeDecodeError):
+            return None
+
+    @staticmethod
+    def _manifest_signature(content):
+        """Manifest content without its version, for comparing two manifests.
+
+        A reapply bumps the version on purpose, so comparing the raw text would
+        make every reapply look like a content change and bump forever.
+        """
+        try:
+            manifest = ast.literal_eval(content)
+        except (ValueError, SyntaxError):
+            return content
+        if not isinstance(manifest, dict):
+            return content
+        manifest = dict(manifest)
+        manifest.pop('version', None)
+        return pprint.pformat(manifest, width=100, sort_dicts=True)
+
+    @staticmethod
+    def _bump_version(content):
+        """Raise the last version component so Odoo reloads the module."""
+        try:
+            manifest = ast.literal_eval(content)
+        except (ValueError, SyntaxError):
+            return content
+        if not isinstance(manifest, dict):
+            return content
+        version = str(manifest.get('version') or '18.0.1.0.0')
+        parts = version.split('.')
+        try:
+            parts[-1] = str(int(parts[-1]) + 1)
+        except ValueError:
+            parts.append('1')
+        manifest['version'] = '.'.join(parts)
+        return pprint.pformat(manifest, width=100, sort_dicts=False) + '\n'
+
+    def _module_file_diff(self, path, files):
+        """Payload files whose content differs from the copy on disk."""
+        changed = []
+        for rel, content in sorted(files.items()):
+            disk = self._read_module_file(os.path.join(path, rel))
+            if disk is None:
+                changed.append(rel)
+            elif rel == '__manifest__.py':
+                if self._manifest_signature(disk) != self._manifest_signature(content):
+                    changed.append(rel)
+            elif disk != content:
+                changed.append(rel)
+        return changed
+
+    def _manifest_version(self, path):
+        content = self._read_module_file(os.path.join(path, '__manifest__.py'))
+        if not content:
+            return ''
+        try:
+            manifest = ast.literal_eval(content)
+        except (ValueError, SyntaxError):
+            return ''
+        if not isinstance(manifest, dict):
+            return ''
+        return str(manifest.get('version') or '')
+
+    def _sync_module_files(self, path, files):
+        """Write the payload files under path, bumping the version if needed.
+
+        A module directory left from an earlier apply keeps the old manifest
+        and the old files, so Odoo sees nothing new. The per file comparison
+        rewrites what changed and raises the version, and leaves an identical
+        module untouched.
+        """
+        existed = os.path.isdir(path)
+        changed = self._module_file_diff(path, files) if existed else sorted(files)
+        if existed and not changed:
+            return {
+                'existed': True,
+                'changed': [],
+                'version': self._manifest_version(path),
+            }
+        if not existed:
+            os.makedirs(path, exist_ok=True)
+        files = dict(files)
+        if existed:
+            files['__manifest__.py'] = self._bump_version(files['__manifest__.py'])
+        for rel, content in files.items():
+            full = os.path.join(path, rel)
+            folder = os.path.dirname(full)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            with open(full, 'w', encoding='utf-8') as handle:
+                handle.write(content)
+        return {
+            'existed': existed,
+            'changed': changed,
+            'version': self._manifest_version(path),
+        }
+
     def _apply_module(self, payload):
         module_name = payload['module']
         files = payload['files']
@@ -922,13 +1131,7 @@ class OdooClawChange(models.Model):
         if not private:
             raise UserError(_('No writable private addons path is configured.'))
         path = os.path.join(private, module_name)
-        existed = os.path.isdir(path)
-        os.makedirs(path, exist_ok=True)
-        for rel, content in files.items():
-            full = os.path.join(path, rel)
-            os.makedirs(os.path.dirname(full), exist_ok=True)
-            with open(full, 'w', encoding='utf-8') as handle:
-                handle.write(content)
+        sync = self._sync_module_files(path, files)
         link = os.path.join(auto_dir, module_name)
         if not os.path.lexists(link):
             os.symlink(os.path.relpath(path, auto_dir), link)
@@ -937,7 +1140,9 @@ class OdooClawChange(models.Model):
         if not module:
             raise UserError(_('Module %s was not found after update_list.', module_name))
         if module.state == 'installed':
-            module.button_immediate_upgrade()
+            # Identical files need no upgrade: Odoo would reload the same code.
+            if sync['changed'] or not sync['existed']:
+                module.button_immediate_upgrade()
         else:
             module.button_immediate_install()
         self.env.registry.clear_cache()
@@ -949,7 +1154,10 @@ class OdooClawChange(models.Model):
             'kind': 'module',
             'module': module_name,
             'path': path,
-            'existed': existed,
+            'existed': sync['existed'],
+            'changed': bool(sync['changed']),
+            'files_changed': sync['changed'],
+            'version': sync['version'],
             'state': module.state,
         }
 
