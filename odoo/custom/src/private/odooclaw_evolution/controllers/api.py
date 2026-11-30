@@ -11,6 +11,14 @@ _logger = logging.getLogger(__name__)
 
 CONTEXT_TAGS = ('field', 'group', 'page', 'button', 'notebook')
 
+RECORDS_DEFAULT_LIMIT = 100
+RECORDS_MAX_LIMIT = 1000
+DOMAIN_OPERATORS = frozenset((
+    '=', '!=', '>', '>=', '<', '<=', '=?', 'in', 'not in', 'like', 'not like',
+    '=like', '=ilike', 'ilike', 'not ilike', 'child_of', 'parent_of',
+))
+DOMAIN_PREFIXES = ('&', '|', '!')
+
 
 class OdooClawEvolutionApi(http.Controller):
 
@@ -127,6 +135,116 @@ class OdooClawEvolutionApi(http.Controller):
             if len(result) >= max(1, int(limit or 200)):
                 break
         return {'model': model, 'fields': result, 'count': len(result)}
+
+    # The engine speaks JSON-RPC: it posts {"jsonrpc": "2.0", "params": {...}}
+    # and reads the answer from result. The answer is routed as plain HTTP so a
+    # failure can carry its status code (401 without token, 400 for a bad model
+    # or domain) instead of a 200 envelope the caller cannot tell apart.
+    @http.route(
+        '/odooclaw_evolution/api/records',
+        type='http',
+        auth='none',
+        csrf=False,
+        methods=['POST'],
+    )
+    def records(self, **kwargs):
+        if not self._check_token():
+            return request.make_json_response({'error': 'unauthorized'}, status=401)
+        params = self._records_params(kwargs)
+        model = params.get('model')
+        if not isinstance(model, str) or not model:
+            return request.make_json_response({'error': 'model_required'}, status=400)
+        action = params.get('action') or 'search'
+        if action not in ('search', 'count'):
+            return request.make_json_response(
+                {'error': 'unknown_action', 'action': action}, status=400
+            )
+        env = self._api_user()
+        if model not in env:
+            return request.make_json_response(
+                {'error': 'model_not_found', 'model': model}, status=400
+            )
+        record = env[model].sudo()
+        domain = params.get('domain')
+        if domain is None:
+            domain = []
+        invalid = self._invalid_domain(domain)
+        if invalid:
+            return request.make_json_response(
+                {'error': 'invalid_domain', 'message': invalid, 'domain': domain},
+                status=400,
+            )
+        fields = params.get('fields') or []
+        if not isinstance(fields, list) or any(
+            not isinstance(name, str) for name in fields
+        ):
+            return request.make_json_response(
+                {'error': 'invalid_fields', 'message': 'fields must be a list of names'},
+                status=400,
+            )
+        unknown = [name for name in fields if name not in record._fields]
+        if unknown:
+            return request.make_json_response(
+                {'error': 'invalid_fields', 'fields': unknown}, status=400
+            )
+        try:
+            total = record.search_count(domain)
+        except Exception as error:  # noqa: BLE001 - the caller needs the reason
+            _logger.info('OdooClaw records count failed: %s', error)
+            return request.make_json_response(
+                {'error': 'invalid_domain', 'message': str(error), 'domain': domain},
+                status=400,
+            )
+        if action == 'count':
+            return request.make_json_response({'jsonrpc': '2.0', 'result': {'count': total}})
+        try:
+            rows = record.search_read(
+                domain,
+                fields or None,
+                limit=self._records_limit(params),
+            )
+        except Exception as error:  # noqa: BLE001 - the caller needs the reason
+            _logger.info('OdooClaw records search failed: %s', error)
+            return request.make_json_response(
+                {'error': 'search_failed', 'message': str(error)}, status=400
+            )
+        return request.make_json_response({
+            'jsonrpc': '2.0',
+            'result': {'model': model, 'records': rows, 'count': total},
+        })
+
+    def _records_params(self, fallback):
+        """Read the call parameters, under params and flat alike."""
+        body = request.httprequest.get_json(silent=True)
+        if isinstance(body, dict):
+            nested = body.get('params')
+            if isinstance(nested, dict):
+                return nested
+            return body
+        return dict(fallback)
+
+    def _records_limit(self, params):
+        try:
+            limit = int(params.get('limit') or RECORDS_DEFAULT_LIMIT)
+        except (TypeError, ValueError):
+            limit = RECORDS_DEFAULT_LIMIT
+        return max(1, min(limit, RECORDS_MAX_LIMIT))
+
+    def _invalid_domain(self, domain):
+        """Return why a domain cannot reach the ORM, or an empty string."""
+        if not isinstance(domain, list):
+            return 'a domain must be a list of terms'
+        for term in domain:
+            if isinstance(term, str) and term in DOMAIN_PREFIXES:
+                continue
+            if not isinstance(term, (list, tuple)) or len(term) not in (2, 3):
+                return 'every term must be ["<field>", "<operator>", <value>]'
+            name, operator = term[0], term[1]
+            if not isinstance(name, str) or not name:
+                return 'every term needs a field name'
+            if operator not in DOMAIN_OPERATORS:
+                return 'unknown operator %r' % (operator,)
+        return ''
 
     @http.route(
         '/odooclaw_evolution/api/change',
