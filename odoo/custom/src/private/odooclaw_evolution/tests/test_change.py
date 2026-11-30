@@ -427,3 +427,181 @@ class TestOdooClawChange(TransactionCase):
         change = self._change('module', payload, level='n2')
         normalized = change._ensure_module_acl(change._parse_payload())
         self.assertNotIn('security/ir.model.access.csv', normalized['files'])
+
+    # An applied change is only as true as the artifact it points at: these
+    # tests cover the ledger after someone deletes that artifact outside it.
+
+    def test_applied_view_with_intact_artifact_is_left_alone(self):
+        change = self._view_change(
+            '<data><xpath expr="//field[@name=\'comment\']" position="after">'
+            '<div name="evo_intact">EVO</div></xpath></data>',
+            name='res.partner.evo.intact.view',
+        )
+        change.action_validate()
+        change.action_apply()
+        first_snapshot = json.loads(change.snapshot)
+        views_before = self.env['ir.ui.view'].search_count([])
+        change.action_apply()
+        self.assertEqual(change.status, 'applied')
+        self.assertEqual(self.env['ir.ui.view'].search_count([]), views_before)
+        self.assertEqual(json.loads(change.snapshot)['view_id'], first_snapshot['view_id'])
+
+    def test_applied_view_with_deleted_view_is_reapplied(self):
+        change = self._view_change(
+            '<data><xpath expr="//field[@name=\'comment\']" position="after">'
+            '<div name="evo_reapply">EVO</div></xpath></data>',
+            name='res.partner.evo.reapply.view',
+        )
+        change.action_validate()
+        change.action_apply()
+        first_snapshot = json.loads(change.snapshot)
+        self.env['ir.ui.view'].browse(first_snapshot['view_id']).unlink()
+        self.assertTrue(change._missing_artifacts(change._parse_payload()))
+
+        change.action_apply()
+
+        self.assertEqual(change.status, 'applied')
+        second_snapshot = json.loads(change.snapshot)
+        self.assertNotEqual(second_snapshot['view_id'], first_snapshot['view_id'])
+        self.assertTrue(self.env['ir.ui.view'].browse(second_snapshot['view_id']).exists())
+        self.assertIn('reapplied', (change.note or '').lower())
+
+    def test_applied_field_with_deleted_field_is_reapplied(self):
+        change = self._change('field', {
+            'model': 'res.partner',
+            'name': 'x_evo_reapply_field',
+            'ttype': 'char',
+            'field_description': 'Evo reapply field',
+            'help': 'Campo de prueba de la reaplicacion.',
+        })
+        change.action_validate()
+        change.action_apply()
+        field = self.env['ir.model.fields'].search([
+            ('model', '=', 'res.partner'),
+            ('name', '=', 'x_evo_reapply_field'),
+        ], limit=1)
+        self.assertTrue(field)
+        # Odoo refuses to drop a field a view still names, so remove the auto
+        # placed view first: both are the artifact the change created.
+        self.env['ir.ui.view'].search([
+            ('name', '=', 'odooclaw.res.partner.x_evo_reapply_field'),
+        ]).unlink()
+        field.unlink()
+
+        change.action_apply()
+
+        self.assertEqual(change.status, 'applied')
+        self.assertTrue(self.env['ir.model.fields'].search_count([
+            ('model', '=', 'res.partner'),
+            ('name', '=', 'x_evo_reapply_field'),
+        ]))
+
+    def test_applied_change_without_payload_fails_as_artifact_missing(self):
+        # The bot was told "already applied" for a change whose view had been
+        # reverted. With no payload left there is nothing to reapply, so the
+        # ledger must say failed and why, never applied.
+        change = self.Change.create({
+            'name': 'Missing artifact',
+            'kind': 'view',
+            'level': 'n1',
+            'payload': '{}',
+            'status': 'applied',
+            'snapshot': json.dumps({'kind': 'view', 'view_id': 99999999}),
+        })
+        message = ''
+        try:
+            change.action_apply()
+        except UserError as error:
+            message = str(error)
+        else:
+            self.fail('an applied change with a missing artifact must not pass')
+        self.assertIn('artifact missing', message.lower())
+        self.assertIn('ir.ui.view', message)
+        self.assertEqual(change.status, 'failed')
+        self.assertIn('artifact missing', (change.note or '').lower())
+
+    def test_missing_module_artifact_needs_the_directory_and_the_install(self):
+        change = self.Change.create({
+            'name': 'Module artifact',
+            'kind': 'module',
+            'level': 'n2',
+            'payload': json.dumps({'module': 'oc_artifact_gate', 'files': {}}),
+            'status': 'applied',
+            'snapshot': json.dumps({
+                'kind': 'module',
+                'module': 'oc_artifact_gate',
+                'path': '/nonexistent/oc_artifact_gate',
+            }),
+        })
+        missing = change._missing_artifacts({'module': 'oc_artifact_gate'})
+        self.assertTrue(any('directory' in item for item in missing))
+        self.assertTrue(any('not installed' in item for item in missing))
+
+    def _sync_files(self, version='18.0.1.0.0', content='name = 1\n'):
+        return {
+            '__manifest__.py': (
+                "{'name': 'Sync', 'version': '%s', "
+                "'depends': ['base'], 'installable': True}" % version
+            ),
+            '__init__.py': '',
+            'models/demo.py': content,
+        }
+
+    def test_existing_module_with_identical_files_is_left_untouched(self):
+        import os
+        import tempfile
+
+        base = tempfile.mkdtemp(prefix='oc_sync_')
+        path = os.path.join(base, 'oc_sync_demo')
+        change = self._change('module', {'module': 'oc_sync_demo', 'files': {}}, level='n2')
+        files = self._sync_files()
+        change._sync_module_files(path, files)
+        manifest = os.path.join(path, '__manifest__.py')
+        before = os.path.getmtime(manifest)
+
+        sync = change._sync_module_files(path, files)
+
+        self.assertEqual(sync['changed'], [])
+        self.assertTrue(sync['existed'])
+        self.assertEqual(sync['version'], '18.0.1.0.0')
+        self.assertEqual(os.path.getmtime(manifest), before)
+
+    def test_existing_module_with_changed_files_is_rewritten_and_bumped(self):
+        import os
+        import tempfile
+
+        base = tempfile.mkdtemp(prefix='oc_sync_')
+        path = os.path.join(base, 'oc_sync_demo')
+        change = self._change('module', {'module': 'oc_sync_demo', 'files': {}}, level='n2')
+        change._sync_module_files(path, self._sync_files())
+        changed_files = self._sync_files(content='name = 2\n')
+
+        sync = change._sync_module_files(path, changed_files)
+
+        self.assertEqual(sync['changed'], ['models/demo.py'])
+        self.assertEqual(sync['version'], '18.0.1.0.1')
+        with open(os.path.join(path, 'models/demo.py'), encoding='utf-8') as handle:
+            self.assertEqual(handle.read(), 'name = 2\n')
+        manifest = ast.literal_eval(
+            change._read_module_file(os.path.join(path, '__manifest__.py'))
+        )
+        self.assertEqual(manifest['version'], '18.0.1.0.1')
+        self.assertEqual(manifest['name'], 'Sync')
+
+    def test_bumped_version_alone_is_not_a_file_change(self):
+        # A reapply bumps the version; the next reapply of the same payload
+        # must see the module as identical instead of bumping forever.
+        import os
+        import tempfile
+
+        base = tempfile.mkdtemp(prefix='oc_sync_')
+        path = os.path.join(base, 'oc_sync_demo')
+        change = self._change('module', {'module': 'oc_sync_demo', 'files': {}}, level='n2')
+        files = self._sync_files()
+        change._sync_module_files(path, files)
+        change._sync_module_files(path, self._sync_files(content='name = 3\n'))
+
+        sync = change._sync_module_files(path, self._sync_files(content='name = 3\n'))
+
+        self.assertEqual(sync['changed'], [])
+        self.assertEqual(sync['version'], '18.0.1.0.1')
