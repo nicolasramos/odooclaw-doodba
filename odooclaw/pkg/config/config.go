@@ -747,14 +747,70 @@ type MediaCleanupConfig struct {
 }
 
 type ToolsConfig struct {
-	AllowReadPaths  []string           `json:"allow_read_paths"  env:"ODOOCLAW_TOOLS_ALLOW_READ_PATHS"`
-	AllowWritePaths []string           `json:"allow_write_paths" env:"ODOOCLAW_TOOLS_ALLOW_WRITE_PATHS"`
-	Web             WebToolsConfig     `json:"web"`
-	Cron            CronToolsConfig    `json:"cron"`
-	Exec            ExecConfig         `json:"exec"`
-	Skills          SkillsToolsConfig  `json:"skills"`
-	MediaCleanup    MediaCleanupConfig `json:"media_cleanup"`
-	MCP             MCPConfig          `json:"mcp"`
+	AllowReadPaths  []string             `json:"allow_read_paths"  env:"ODOOCLAW_TOOLS_ALLOW_READ_PATHS"`
+	AllowWritePaths []string             `json:"allow_write_paths" env:"ODOOCLAW_TOOLS_ALLOW_WRITE_PATHS"`
+	Web             WebToolsConfig       `json:"web"`
+	Cron            CronToolsConfig      `json:"cron"`
+	Exec            ExecConfig           `json:"exec"`
+	Skills          SkillsToolsConfig    `json:"skills"`
+	MediaCleanup    MediaCleanupConfig   `json:"media_cleanup"`
+	MCP             MCPConfig            `json:"mcp"`
+	Selection       ToolsSelectionConfig `json:"selection"`
+	Claims          ClaimsGuardConfig    `json:"claims"`
+	History         ToolsHistoryConfig   `json:"history"`
+}
+
+// DefaultMaxHistoryMessages caps the conversation history sent to the model
+// when tools.history.max_messages is unset. A long chatter thread otherwise
+// overflows the context window and the run answers "Context window exceeded"
+// instead of the user.
+const DefaultMaxHistoryMessages = 40
+
+// ToolsHistoryConfig controls how much conversation history reaches the model.
+type ToolsHistoryConfig struct {
+	// MaxMessages is the most history messages kept per request, system
+	// prompt excluded. 0 means DefaultMaxHistoryMessages; a negative value
+	// disables the cap.
+	MaxMessages int `json:"max_messages" env:"ODOOCLAW_TOOLS_HISTORY_MAX_MESSAGES"`
+}
+
+// GetMaxMessages returns the effective history cap: the configured value, or
+// DefaultMaxHistoryMessages when it is unset.
+func (c ToolsHistoryConfig) GetMaxMessages() int {
+	if c.MaxMessages == 0 {
+		return DefaultMaxHistoryMessages
+	}
+	return c.MaxMessages
+}
+
+// ClaimsGuardConfig controls the veracity guard on the final answer. The guard
+// replaces (or annotates) an answer that claims a change the run never applied.
+type ClaimsGuardConfig struct {
+	// Guard enables the check. Unset means enabled: a nil value keeps the
+	// product rule on for configs that predate this field.
+	Guard *bool `json:"guard,omitempty" env:"ODOOCLAW_TOOLS_CLAIMS_GUARD"`
+}
+
+// Enabled reports the effective value of the guard.
+func (c ClaimsGuardConfig) Enabled() bool {
+	return c.Guard == nil || *c.Guard
+}
+
+// ToolsSelectionConfig controls the per-turn short tool list. The full
+// catalogue is always loaded in the registry; this only decides what is
+// shown to the model on each turn.
+type ToolsSelectionConfig struct {
+	// Mode is "dynamic" (short list per turn, the default) or "all"
+	// (every registered tool, the legacy behaviour).
+	Mode string `json:"mode" env:"ODOOCLAW_TOOLS_SELECTION_MODE"`
+	// MaxTools caps the short list. 0 means the built-in default (14).
+	MaxTools int `json:"max_tools" env:"ODOOCLAW_TOOLS_SELECTION_MAX_TOOLS"`
+	// Always lists tool names that must never be missing from the short
+	// list. find_tools is added automatically when registered.
+	Always []string `json:"always" env:"ODOOCLAW_TOOLS_SELECTION_ALWAYS"`
+	// Areas lists the workspace's active functional areas (accounting,
+	// sales, inventory...). When empty, tools are not filtered by area.
+	Areas []string `json:"areas" env:"ODOOCLAW_TOOLS_SELECTION_AREAS"`
 }
 
 type SkillsToolsConfig struct {

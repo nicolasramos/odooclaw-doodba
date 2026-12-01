@@ -79,6 +79,61 @@ name, `mcp_odoo_manager_odoo_read` to read it, `mcp_odoo_manager_odoo_write` to 
 and `mcp_odoo_manager_odoo_create` to create a record. A value goes into its field, never into a
 new field: `dev_*` changes structure (views, fields, modules), not business data.
 
+## New modules from parameters (`dev_*` builders)
+
+`dev_*` changes structure (views, fields, modules), not business data. The
+builders below take parameters only: they render an Odoo module and propose it
+to the change ledger with `kind=module` and `payload {name, files}`. Never write
+the module files yourself and never call `dev_propose_change` for one of them.
+
+Every generated module is `oc_*`, version `18.0.1.0.0`, license `LGPL-3`, and
+carries its own `__manifest__.py`, so it installs and uninstalls on its own. A
+field name, a model or a group the tool cannot resolve is reported with the
+closest real names and nothing is proposed.
+
+- `dev_report` - printable PDF of a model. Parameters: `model`, `title`,
+  `columns [{field, label, width}]`, `domain`, `orientation` (`portrait` or
+  `landscape`), `header_text`, `footer_text`, `menu`, `parent_menu_xmlid`,
+  `depends`, `apply`. It refuses a column the model does not have. The module
+  `oc_report_<slug>` depends on `web`, and carries the A4 paperformat with the
+  requested orientation, the QWeb template (a header row and one row per
+  document, `t-field` per column), the `ir.actions.report` bound to the model so
+  the report appears in its Print menu, and the menu entry when asked.
+- `dev_automation` - run one action on create or on a watched write. Parameters:
+  `model`, `name`, `trigger` (`create` or `write`), `watch_fields` (write only),
+  `condition_domain`, `action` (`{set_field: {field, value}}`,
+  `{message: {body}}` or `{activity: {summary, note}}`), `depends`, `apply`. The
+  module `oc_automation_<slug>` inherits the model, overrides `create` or
+  `write`, filters the affected records with `filtered_domain` and runs the
+  action without `sudo` and without `eval`; a context guard stops the action's
+  own write from firing it again. `message` and `activity` add `mail` to the
+  dependencies. Two automations on one model do not collide: every helper and
+  watch list carries the module slug.
+- `dev_acl` - permissions and a record rule for one group. Parameters: `model`,
+  `group` (xmlid, default `base.group_user`), `read`, `write`, `create`,
+  `delete`, `rule {name, domain, groups}`. It refuses a model that does not
+  exist, a group that is not a full xmlid, a group Odoo cannot resolve (it
+  checks `ir.model.data` and lists real groups such as `base.group_user` or
+  `base.group_system`), and an access row with no permission. The module
+  `oc_acl_<slug>` carries `security/oc_acl.xml` with the `ir.model.access`
+  record and, when asked, the `ir.rule` whose groups default to the access
+  group.
+- `dev_import` - load a CSV through a module. Parameters: `model`, `csv` (the
+  file content as text), `mapping {column: field}`, `mode` (`create`, `update`
+  or `upsert`), `key_field` (required by `update` and `upsert`, and it must be
+  mapped), `depends`, `apply`. It refuses a mapped field the model does not
+  have, a column that is not in the CSV header, a ragged CSV and a CSV without
+  data rows. Escaped line breaks in the CSV are normalised before parsing. The
+  module `oc_import_<model>_<hash8>` carries `models/oc_import.py` with the rows
+  embedded as a Python literal, so it needs no data file, no `csv` import and
+  no `open()`, plus a `post_init_hook` that creates or updates the records on
+  install. Different rows produce a different module name, so a second import
+  to the same model runs its hook again; identical rows reuse the same module.
+  After applying it counts the records by the import keys and returns
+  `rows_found`; zero rows is an error, never a success. `update` finds each
+  record by `key_field` and never creates one, so running it again does not
+  duplicate records.
+
 ## Changing a sale order line (quantity, price, discount)
 
 A quantity lives on the order line, not on the order. First find the line:

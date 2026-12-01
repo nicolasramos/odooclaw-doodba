@@ -7,7 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.2.2] - 2026-11-30
+
+### Added
+
+- `dev_report`: builds a QWeb PDF report, its action and an optional menu from parameters (model, title, columns, domain, orientation).
+- `dev_automation`: builds a module that reacts on create or write with a domain condition and an action (set a field, post a message, create an activity).
+- `dev_acl`: grants or restricts model access per group and adds record rules by domain.
+- `dev_import`: imports a CSV with a column-to-field mapping as an install hook, in create, update or upsert mode.
+
+### Fixed
+
+- Generated modules are proposed with the payload key the ledger reads, so every module builder can be applied.
+- `dev_acl` resolves the group against `ir.model.data` before proposing, and names the groups that do exist when the xmlid does not.
+- `dev_import` verifies the rows after the apply, and accepts escaped line breaks in a CSV that arrives from chat.
+- The Odoo module exposes `/odooclaw_evolution/api/records` (search and count by domain), which is what lets `dev_acl` and `dev_import` check against Odoo instead of trusting the report.
+
+## [1.2.1] - 2026-11-30
+
+### Added
+
+- `dev_view`: generic inherited view builder (model, view type, columns, domain, order, group_by, menu). The model never writes XML.
+- Per-turn tool selection: short list (12 by default) with a fixed core, scored by the message, plus `find_tools` over the full catalog. `tools.selection.mode` (`dynamic` default, `all` as escape) and per-turn telemetry.
+
+### Fixed
+
+- `dev_view` refuses columns the model does not have, with closest-name suggestions, before proposing anything.
+- View applies are atomic: the arch is validated against the model (including x2many subviews) and created views are removed if the apply fails.
+- Final answers that claim a change was applied are corrected when the run applied nothing, quoting the last tool error.
+- Inherited `position` markers are validated against the view's model, not the comodel.
+
 ## [Unreleased]
+
+### Added
+- `dev_view` builds a whole inherited view (list, form or kanban) from parameters: columns with existing or new fields, default order, and the window action and menu entry when asked. It reads the base view, refuses a missing anchor and never asks the model for XML.
+- `dev_report` builds a printable QWeb report from parameters (model, title, columns with widths, domain, orientation, header and footer text, menu) and proposes the module `oc_report_<slug>` with the A4 paperformat, the template, the report action and the menu.
+- `dev_automation` builds an `oc_automation_<slug>` module that inherits the target model, overrides `create` or `write`, filters with the condition domain and runs one action (write a field, post a message or schedule an activity) without `sudo` and without `eval`.
+- `dev_acl` builds `oc_acl_<slug>` with the `ir.model.access` row for one group and, when asked, an `ir.rule` with its domain and groups.
+- `dev_import` builds `oc_import_<slug>` with `data/import.csv`, a column-to-field mapping and a `post_init_hook` that creates or updates the records on install and reports the counts in the log.
+- The four builders validate every field against the model fields endpoint and refuse an unknown name with the closest real ones, proposing nothing.
+
+### Fixed
+- `dev_view` checks every column without `new` against the model fields and refuses an unknown name with the closest real ones, proposing nothing, instead of leaving a view in `validated` that Odoo cannot render.
 
 ## [1.2.0] - 2026-11-30
 

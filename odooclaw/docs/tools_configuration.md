@@ -7,11 +7,84 @@ OdooClaw's tools configuration is located in the `tools` field of `config.json`.
 ```json
 {
   "tools": {
+    "selection": { ... },
+    "claims": { "guard": true },
     "web": { ... },
     "mcp": { ... },
     "exec": { ... },
     "cron": { ... },
     "skills": { ... }
+  }
+}
+```
+
+## Tool Selection
+
+The full tool catalogue is always loaded. On every turn the engine builds a
+short list for the model and keeps everything else reachable by name.
+
+| Config      | Type   | Default   | Description                                                        |
+| ----------- | ------ | --------- | ------------------------------------------------------------------ |
+| `mode`      | string | `dynamic` | `dynamic` builds a short list per turn; `all` sends the catalogue.  |
+| `max_tools` | int    | `14`      | Cap on the short list (`0` uses the default).                       |
+| `always`    | array  | core list | Tool names that must never be missing from the short list.          |
+| `areas`     | array  | `[]`      | Active workspace areas; empty means no area filtering.              |
+
+The default `always` list is `dev_view`, `dev_get_fields`, `odoo_search_read`
+and `odoo_write`. `find_tools` is added automatically, so the core takes five
+of the fourteen slots and nine are left for the ranked candidates. `find_tools`
+searches the whole catalogue and returns up to five tool schemas. A tool that
+is not in the short list can still be called by name; an unknown name returns
+the closest catalogue names.
+
+Ranking strips the channel noise before it scores: the `[Odoo Context: ...]`
+record header, HTML tags and `data-oe-*` attributes from mention markup, and
+the words `odoo`, `model`, `id`, `data`, `href` and `oe`. A tool name matches
+whole (`dev_report`, `dev report`, `devreport`) with more weight than a single
+part, and Spanish intent wording routes the generic builders: a report asks for
+`dev_report`, permissions for `dev_acl`, a CSV load for `dev_import` and a
+trigger ("cuando se confirme", "avisa") for `dev_automation`.
+
+Areas match `accounting`, `sales`, `purchases`, `inventory`, `crm`, `project`,
+`hr` and `helpdesk`. Tools with no recognizable area are never filtered out.
+
+```json
+{
+  "tools": {
+    "selection": {
+      "mode": "dynamic",
+      "max_tools": 14,
+      "always": ["dev_view", "dev_get_fields", "odoo_search_read", "odoo_write"],
+      "areas": []
+    }
+  }
+}
+```
+
+## Claims Guard
+
+The claims guard checks the final answer against what the tools of the same run
+really did. The bot must never say it created, applied or installed something
+when the engine applied nothing, which is what small local models do after a
+rejected `dev_view` or a draft that never reached `dev_apply_change`.
+
+When the answer claims a change and no `dev_*` tool in the run reports an
+application, the guard replaces the message with a truthful one that uses the
+last tool error as the reason. If the run has no tool error to cite, the
+original answer is kept and a closing note is appended:
+`Nota: no se ha aplicado ningun cambio; el motor rechazo la peticion.`
+
+Answers that claim nothing, answers that say nothing was applied, and runs
+where a change really was applied pass through untouched.
+
+| Config  | Type | Default | Description                                     |
+| ------- | ---- | ------- | ----------------------------------------------- |
+| `guard` | bool | `true`  | Correct answers that claim work the run did not do. |
+
+```json
+{
+  "tools": {
+    "claims": { "guard": true }
   }
 }
 ```

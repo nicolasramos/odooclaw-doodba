@@ -382,6 +382,16 @@ func DefaultConfig() *Config {
 				Enabled: true,
 				Servers: map[string]MCPServerConfig{},
 			},
+			Selection: ToolsSelectionConfig{
+				Mode:     "dynamic",
+				MaxTools: 14,
+				Always: []string{
+					"dev_view",
+					"dev_get_fields",
+					"odoo_search_read",
+					"odoo_write",
+				},
+			},
 		},
 		Heartbeat: HeartbeatConfig{
 			Enabled:  true,
