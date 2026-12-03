@@ -84,15 +84,24 @@ if [ -n "${ODOOCLAW_REPLY_TOKEN:-}" ]; then
     # Without the last one the Evolution module answers 401 to every dev_* call
     # (the engine presents channels.odoo.webhook_token, which is this same value).
     set_param() {
-        PGPASSWORD="${PGPASSWORD:-odoopassword}" "${PSQL[@]}" -q \
-            -v k="$1" -v v="$2" -c \
-            "INSERT INTO ir_config_parameter (key, value, create_date, write_date, create_uid, write_uid)
-             SELECT :'k', :'v', now(), now(), 1, 1
-             WHERE NOT EXISTS (SELECT 1 FROM ir_config_parameter WHERE key = :'k');
-             UPDATE ir_config_parameter SET value = :'v', write_date = now()
-             WHERE key = :'k';"
+        local key="$1" value="$2" sql rc
+        # Variables (:'k') are not expanded inside psql -c, only when reading a
+        # file; passing them there failed with `syntax error at or near ":"` and
+        # left the three parameters on the previous value while the gateway
+        # moved to the new one, which rejects every webhook.
+        sql="$(mktemp)"
+        cat >"$sql" <<SQL
+INSERT INTO ir_config_parameter (key, value, create_date, write_date, create_uid, write_uid)
+SELECT '$key', '$value', now(), now(), 1, 1
+WHERE NOT EXISTS (SELECT 1 FROM ir_config_parameter WHERE key = '$key');
+UPDATE ir_config_parameter SET value = '$value', write_date = now() WHERE key = '$key';
+SQL
+        PGPASSWORD="${PGPASSWORD:-odoopassword}" "${PSQL[@]}" -q -f "$sql"
+        rc=$?
+        rm -f "$sql"
+        return $rc
     }
-    for _ in $(seq 1 150); do
+    for _ in $(seq 1 60); do
         if schema_ready; then
             ok=1
             for key in odooclaw.reply_token odooclaw.webhook_token odooclaw_evolution.api_token; do
