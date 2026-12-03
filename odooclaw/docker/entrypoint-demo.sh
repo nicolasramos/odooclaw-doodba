@@ -39,6 +39,12 @@ mkdir -p "${CONFIG_DIR}"
 # .23 endpoint: the same tool called mcp_odoo-manager_odoo_count comes back with
 # no tool_calls and empty content; called mcp_odoo_manager_odoo_count it returns
 # a native tool_calls payload. Keep it underscore-only if the model changes.
+#
+# allow_group_mentions is TRUE on purpose. The demo's entry point is the chatter
+# of a record, and there is_dm is false: with the flag off, OdooChannel drops the
+# webhook with "group_mentions_disabled" and the bot never answers where the demo
+# happens. The module only posts when the bot partner is mentioned, so this does
+# not turn the bot into a listener of every channel message.
 cat > "${CONFIG_FILE}" <<JSON
 {
   "agents": {
@@ -67,7 +73,7 @@ cat > "${CONFIG_FILE}" <<JSON
       "webhook_port": 18790,
       "webhook_path": "/webhook/odoo",
       "target_db": "${ODOO_DB:-demo}",
-      "allow_group_mentions": false
+      "allow_group_mentions": true
     }
   },
   "tools": {

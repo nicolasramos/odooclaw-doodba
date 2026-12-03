@@ -9,10 +9,12 @@ import (
 	"strings"
 
 	"github.com/nicolasramos/odooclaw/pkg/config"
+	"github.com/nicolasramos/odooclaw/pkg/logger"
 	"github.com/nicolasramos/odooclaw/pkg/providers"
 	"github.com/nicolasramos/odooclaw/pkg/routing"
 	"github.com/nicolasramos/odooclaw/pkg/session"
 	"github.com/nicolasramos/odooclaw/pkg/tools"
+	"github.com/nicolasramos/odooclaw/pkg/tools/selection"
 )
 
 // AgentInstance represents a fully configured agent with its own workspace,
@@ -44,6 +46,22 @@ type AgentInstance struct {
 	// many tools are sent to non-local (cloud) models. Local models keep a
 	// fixed cap of 5 regardless of this value.
 	MaxCloudToolsInPrompt *int
+
+	// MaxTools, when non-nil, overrides every other cap (including the fixed
+	// cap of 5 for local models). 0 means no cap at all: the whole catalogue
+	// reaches the model.
+	MaxTools *int
+
+	// ToolMode, when set, overrides the name-based heuristic for how tool
+	// definitions are delivered: "native" (OpenAI tools array) or "text".
+	ToolMode string
+
+	// Tool selection (tools.selection in config). Mode is "dynamic" (short
+	// list per turn, default) or "all" (whole catalogue, legacy).
+	ToolSelectionMode     string
+	ToolSelectionMaxTools int
+	ToolSelectionAlways   []string
+	ToolSelectionAreas    []string
 }
 
 // NewAgentInstance creates an agent instance from config.
@@ -79,6 +97,13 @@ func NewAgentInstance(
 	toolsRegistry.Register(tools.NewEditFileTool(workspace, restrict, allowWritePaths))
 	toolsRegistry.Register(tools.NewAppendFileTool(workspace, restrict, allowWritePaths))
 
+	// find_tools searches the whole catalogue and is the escape hatch for the
+	// dynamic short list, so it is only registered when selection is enabled.
+	toolSelection := resolveToolSelection(cfg)
+	if toolSelection.Mode == selection.ModeDynamic {
+		toolsRegistry.Register(tools.NewFindToolsTool(toolsRegistry))
+	}
+
 	sessionsDir := filepath.Join(workspace, "sessions")
 	sessionsManager := session.NewSessionManager(sessionsDir)
 
@@ -91,10 +116,48 @@ func NewAgentInstance(
 		toolResultMaxChars = *defaults.ToolResultMaxChars
 	}
 	contextBuilder := NewContextBuilder(workspace, contextWindowTokens, toolResultMaxChars)
+	contextBuilder.SetMaxHistoryMessages(cfg.Tools.History.GetMaxMessages())
 	// Local small models need a minimal system prompt. Wire the resolved model
 	// so BuildSystemPrompt can switch to the compact prompt for them.
 	contextBuilder.SetModel(model)
+	contextBuilder.SetToolMode(modelToolMode(cfg, model))
 	contextBuilder.InvalidateCache()
+
+	// NRA-3845: the knowledge base must live in the process that serves the
+	// user. Register knowledge_add as a core tool and attach the retrieval
+	// engine to the registry so tool selection can use KB-driven relevance.
+	toolsRegistry.Register(tools.NewKnowledgeAddTool(contextBuilder.Knowledge()))
+	// OdooClaw Live: dev_* tools act on the Odoo instance bound to this channel.
+	// The Odoo module owns validation, permissions and the change ledger.
+	if cfg != nil && cfg.Channels.Odoo.Enabled {
+		odooURL := os.Getenv("ODOO_URL")
+		if odooURL == "" {
+			odooURL = "http://odoo:8069"
+		}
+		devClient := tools.NewDevClient(odooURL, cfg.Channels.Odoo.WebhookToken)
+		toolsRegistry.Register(tools.NewDevGetContextTool(devClient))
+		toolsRegistry.Register(tools.NewDevGetFieldsTool(devClient))
+		toolsRegistry.Register(tools.NewDevInspectViewTool(devClient))
+		toolsRegistry.Register(tools.NewDevAddFieldToViewTool(devClient))
+		toolsRegistry.Register(tools.NewDevSetViewFieldVisibilityTool(devClient))
+		toolsRegistry.Register(tools.NewDevViewTool(devClient))
+		toolsRegistry.Register(tools.NewDevReportTool(devClient))
+		toolsRegistry.Register(tools.NewDevAutomationTool(devClient))
+		toolsRegistry.Register(tools.NewDevACLTool(devClient))
+		toolsRegistry.Register(tools.NewDevImportTool(devClient))
+		toolsRegistry.Register(tools.NewDevProposeChangeTool(devClient))
+		toolsRegistry.Register(tools.NewDevApplyChangeTool(devClient))
+		toolsRegistry.Register(tools.NewDevDiffTool(devClient))
+		toolsRegistry.Register(tools.NewDevRollbackTool(devClient))
+	}
+	if engine, err := tools.NewRetrievalEngine(tools.NewSynonymRewriter()); err == nil {
+		if err := engine.IndexTools(toolsRegistry); err != nil {
+			logger.WarnCF("agent", "Failed to index tools for retrieval", map[string]any{"error": err.Error()})
+		}
+		toolsRegistry.SetRetrievalEngine(engine)
+	} else {
+		logger.WarnCF("agent", "Failed to create retrieval engine", map[string]any{"error": err.Error()})
+	}
 
 	agentID := routing.DefaultAgentID
 	agentName := ""
@@ -110,7 +173,7 @@ func NewAgentInstance(
 
 	maxIter := defaults.MaxToolIterations
 	if maxIter == 0 {
-		maxIter = 20
+		maxIter = 120
 	}
 
 	maxTokens := defaults.MaxTokens
@@ -193,26 +256,57 @@ func NewAgentInstance(
 		}
 	}
 
-	return &AgentInstance{
-		ID:             agentID,
-		Name:           agentName,
-		Model:          model,
-		Fallbacks:      fallbacks,
-		Workspace:      workspace,
-		MaxIterations:  maxIter,
-		MaxTokens:      maxTokens,
-		Temperature:    temperature,
-		ContextWindow:  maxTokens,
-		Provider:       provider,
-		Sessions:       sessionsManager,
-		ContextBuilder: contextBuilder,
-		Tools:          toolsRegistry,
-		Subagents:      subagents,
-		SkillsFilter:   skillsFilter,
-		Candidates:     candidates,
-		PromptToolsInText: promptToolsInText,
-		MaxCloudToolsInPrompt: maxCloudToolsInPrompt,
+	// Per-model max_tools override: takes precedence over every other cap,
+	// including the fixed cap of 5 for local models. 0 = send everything.
+	var maxTools *int
+	var toolMode string
+	if cfg != nil {
+		if mc, err := cfg.GetModelConfig(model); err == nil && mc != nil {
+			if mc.MaxTools != nil {
+				v := *mc.MaxTools
+				maxTools = &v
+			}
+			toolMode = mc.ToolMode
+		}
 	}
+
+	return &AgentInstance{
+		ID:                    agentID,
+		Name:                  agentName,
+		Model:                 model,
+		Fallbacks:             fallbacks,
+		Workspace:             workspace,
+		MaxIterations:         maxIter,
+		MaxTokens:             maxTokens,
+		Temperature:           temperature,
+		ContextWindow:         maxTokens,
+		Provider:              provider,
+		Sessions:              sessionsManager,
+		ContextBuilder:        contextBuilder,
+		Tools:                 toolsRegistry,
+		Subagents:             subagents,
+		SkillsFilter:          skillsFilter,
+		Candidates:            candidates,
+		PromptToolsInText:     promptToolsInText,
+		MaxCloudToolsInPrompt: maxCloudToolsInPrompt,
+		MaxTools:              maxTools,
+		ToolMode:              toolMode,
+		ToolSelectionMode:     toolSelection.Mode,
+		ToolSelectionMaxTools: toolSelection.MaxTools,
+		ToolSelectionAlways:   toolSelection.Always,
+		ToolSelectionAreas:    toolSelection.Areas,
+	}
+}
+
+// modelToolMode returns the tool_mode declared for a model, or "" when unset.
+func modelToolMode(cfg *config.Config, model string) string {
+	if cfg == nil {
+		return ""
+	}
+	if mc, err := cfg.GetModelConfig(model); err == nil && mc != nil {
+		return mc.ToolMode
+	}
+	return ""
 }
 
 // resolveAgentWorkspace determines the workspace directory for an agent.

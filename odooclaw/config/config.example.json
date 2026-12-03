@@ -277,6 +277,23 @@
     "cron": {
       "exec_timeout_minutes": 5
     },
+    "selection": {
+      "mode": "dynamic",
+      "max_tools": 14,
+      "always": [
+        "dev_view",
+        "dev_get_fields",
+        "odoo_search_read",
+        "odoo_write"
+      ],
+      "areas": []
+    },
+    "claims": {
+      "guard": true
+    },
+    "history": {
+      "max_messages": 40
+    },
     "mcp": {
       "enabled": true,
       "servers": {

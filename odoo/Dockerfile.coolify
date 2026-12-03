@@ -18,8 +18,13 @@ FROM odoo:18
 
 USER root
 
-# OdooClaw Discuss bridge: intercepts Discuss messages and posts the webhook.
+# OdooClaw modules shipped with the demo:
+#   mail_bot_odooclaw   Discuss bridge: intercepts mentions and posts the webhook
+#   odooclaw_mcp        MCP endpoint served by Odoo (dependency of the bridge)
+#   odooclaw_evolution  ledger + hot metadata changes (the dev_* tools' Odoo side)
 COPY custom/src/private/mail_bot_odooclaw /mnt/extra-addons/mail_bot_odooclaw
+COPY custom/src/private/odooclaw_mcp /mnt/extra-addons/odooclaw_mcp
+COPY custom/src/private/odooclaw_evolution /mnt/extra-addons/odooclaw_evolution
 COPY demo-entrypoint.sh /usr/local/bin/demo-entrypoint.sh
 # Periodic demo reset. It runs as its own service (see docker-compose.demo.yaml)
 # but shares this image so there is a single build, and so `odoo` is on PATH for
