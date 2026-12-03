@@ -76,16 +76,32 @@ if schema_ready; then
 fi
 
 if [ -n "${ODOOCLAW_REPLY_TOKEN:-}" ]; then
+    # Three parameters, one shared secret, so every plane of the demo agrees:
+    #   odooclaw.reply_token              /odooclaw/reply and /call_kw_as_user
+    #   odooclaw.webhook_token           what the module sends to the gateway
+    #   odooclaw_evolution.api_token     what the gateway's dev_* tools present to
+    #                                    /odooclaw_evolution/api/*
+    # Without the last one the Evolution module answers 401 to every dev_* call
+    # (the engine presents channels.odoo.webhook_token, which is this same value).
+    set_param() {
+        PGPASSWORD="${PGPASSWORD:-odoopassword}" "${PSQL[@]}" -q \
+            -v k="$1" -v v="$2" -c \
+            "INSERT INTO ir_config_parameter (key, value, create_date, write_date, create_uid, write_uid)
+             SELECT :'k', :'v', now(), now(), 1, 1
+             WHERE NOT EXISTS (SELECT 1 FROM ir_config_parameter WHERE key = :'k');
+             UPDATE ir_config_parameter SET value = :'v', write_date = now()
+             WHERE key = :'k';"
+    }
     for _ in $(seq 1 150); do
         if schema_ready; then
-            PGPASSWORD="${PGPASSWORD:-odoopassword}" "${PSQL[@]}" -q -c \
-                "INSERT INTO ir_config_parameter (key, value, create_date, write_date, create_uid, write_uid)
-                 SELECT 'odooclaw.reply_token', '${ODOOCLAW_REPLY_TOKEN}', now(), now(), 1, 1
-                 WHERE NOT EXISTS (SELECT 1 FROM ir_config_parameter WHERE key = 'odooclaw.reply_token');
-                 UPDATE ir_config_parameter SET value = '${ODOOCLAW_REPLY_TOKEN}', write_date = now()
-                 WHERE key = 'odooclaw.reply_token';" >/dev/null 2>&1 \
-                && echo "[demo-odoo-init] odooclaw.reply_token configured" \
-                && break
+            ok=1
+            for key in odooclaw.reply_token odooclaw.webhook_token odooclaw_evolution.api_token; do
+                set_param "$key" "${ODOOCLAW_REPLY_TOKEN}" || ok=0
+            done
+            if [ "$ok" = "1" ]; then
+                echo "[demo-odoo-init] odooclaw reply/webhook/evolution tokens configured"
+                break
+            fi
         fi
         sleep 2
     done

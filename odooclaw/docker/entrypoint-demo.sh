@@ -73,7 +73,8 @@ cat > "${CONFIG_FILE}" <<JSON
       "webhook_port": 18790,
       "webhook_path": "/webhook/odoo",
       "target_db": "${ODOO_DB:-demo}",
-      "allow_group_mentions": true
+      "allow_group_mentions": true,
+      "webhook_token": "${ODOOCLAW_REPLY_TOKEN}"
     }
   },
   "tools": {
