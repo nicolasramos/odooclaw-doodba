@@ -42,9 +42,16 @@ done
 # Initialise only when the OdooClaw bridge is not present yet.
 NEEDS_INIT=1
 if schema_ready; then
-    INSTALLED=$(PGPASSWORD="${PGPASSWORD:-odoopassword}" "${PSQL[@]}" -tAc \
-        "SELECT state FROM ir_module_module WHERE name = 'mail_bot_odooclaw'" 2>/dev/null | tr -d '[:space:]')
-    [ "$INSTALLED" = "installed" ] && NEEDS_INIT=0
+    # A database that already carries Odoo's schema and at least one installed
+    # module is initialised. Guarding on the bridge's state alone was wrong: a
+    # module left in "to upgrade" by a boot that died mid-upgrade is NOT
+    # "installed", and that turned the next boot into a full --init over live
+    # records, which aborts the registry on the demo datasets it re-imports.
+    INSTALLED_COUNT=$(PGPASSWORD="${PGPASSWORD:-odoopassword}" "${PSQL[@]}" -tAc \
+        "SELECT count(*) FROM ir_module_module WHERE state = 'installed'" 2>/dev/null | tr -d '[:space:]')
+    if [ -n "$INSTALLED_COUNT" ] && [ "$INSTALLED_COUNT" -gt 0 ] 2>/dev/null; then
+        NEEDS_INIT=0
+    fi
 fi
 
 if [ "$NEEDS_INIT" = "1" ]; then

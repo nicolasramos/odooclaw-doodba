@@ -64,23 +64,28 @@ PY
 
 # Which of the wanted modules are not installed? Asked of ir_module_module so the
 # answer reflects what this database actually has, not what the image ships.
+# A module left in "to upgrade" by a boot that died mid-upgrade is upgraded, not
+# installed: --init on it would reload its demo data over live records.
 MISSING=""
+UPGRADE=""
 IFS=',' read -r -a modules <<< "$WANTED"
 for m in "${modules[@]}"; do
     [ -n "$m" ] || continue
     state="$(db_value "SELECT state FROM ir_module_module WHERE name = '$m'")"
-    if [ "$state" != "installed" ]; then
-        MISSING="${MISSING:+$MISSING,}$m"
-    fi
+    case "$state" in
+        installed) ;;
+        "to upgrade") UPGRADE="${UPGRADE:+$UPGRADE,}$m" ;;
+        *) MISSING="${MISSING:+$MISSING,}$m" ;;
+    esac
 done
 
 # Installed modules whose manifest version moved ahead of the database.
-UPGRADE=""
 IFS=',' read -r -a upgradables <<< "$UPGRADE_WANTED"
 for m in "${upgradables[@]}"; do
     [ -n "$m" ] || continue
     state="$(db_value "SELECT state FROM ir_module_module WHERE name = '$m'")"
     [ "$state" = "installed" ] || continue
+    case ",$UPGRADE," in *",$m,"*) continue ;; esac
     installed="$(db_value "SELECT installed_version FROM ir_module_module WHERE name = '$m'")"
     code="$(manifest_version "$m")"
     if [ -n "$code" ] && [ "$installed" != "$code" ]; then
@@ -105,9 +110,16 @@ run_as_odoo() {
 }
 
 run_odoo() {
-    local action="$1" list="$2"
+    local action="$1" list="$2" out
+    out="$(mktemp)"
+    # No pipe: `| tail` would return tail's status and a failed install would be
+    # logged as installed.
     run_as_odoo odoo --database="$DB" "$action=$list" --stop-after-init \
-        --no-http --db-filter="^$DB\$" 2>&1 | tail -8
+        --no-http --db-filter="^$DB\$" >"$out" 2>&1
+    local rc=$?
+    tail -8 "$out"
+    rm -f "$out"
+    return $rc
 }
 
 if [ -n "$MISSING" ]; then
