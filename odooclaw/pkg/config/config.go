@@ -48,18 +48,49 @@ func (f *FlexibleStringSlice) UnmarshalJSON(data []byte) error {
 }
 
 type Config struct {
-	Agents    AgentsConfig    `json:"agents"`
-	Bindings  []AgentBinding  `json:"bindings,omitempty"`
-	Session   SessionConfig   `json:"session,omitempty"`
-	Engram    EngramConfig    `json:"engram,omitempty"`
-	Channels  ChannelsConfig  `json:"channels"`
-	Providers ProvidersConfig `json:"providers,omitempty"`
-	ModelList []ModelConfig   `json:"model_list"` // New model-centric provider configuration
-	Gateway   GatewayConfig   `json:"gateway"`
-	Tools     ToolsConfig     `json:"tools"`
-	Heartbeat HeartbeatConfig `json:"heartbeat"`
-	Devices   DevicesConfig   `json:"devices"`
+	Agents     AgentsConfig     `json:"agents"`
+	Bindings   []AgentBinding   `json:"bindings,omitempty"`
+	Session    SessionConfig    `json:"session,omitempty"`
+	Engram     EngramConfig     `json:"engram,omitempty"`
+	Channels   ChannelsConfig   `json:"channels"`
+	Providers  ProvidersConfig  `json:"providers,omitempty"`
+	ModelList  []ModelConfig    `json:"model_list"` // New model-centric provider configuration
+	Gateway    GatewayConfig    `json:"gateway"`
+	Tools      ToolsConfig      `json:"tools"`
+	Heartbeat  HeartbeatConfig  `json:"heartbeat"`
+	Devices    DevicesConfig    `json:"devices"`
 	Multimodel MultimodelConfig `json:"multimodel,omitempty"`
+	Voice      VoiceConfig      `json:"voice,omitempty"`
+}
+
+// VoiceConfig configures speech input and output. Both sides are
+// OpenAI-compatible endpoints, so any server implementing
+// /v1/audio/transcriptions or /v1/audio/speech works without code changes:
+// Phonon, faster-whisper's server, Qwen3-TTS, Piper or a cloud API.
+type VoiceConfig struct {
+	STT STTConfig `json:"stt,omitempty"`
+	TTS TTSConfig `json:"tts,omitempty"`
+}
+
+// STTConfig describes the speech-to-text endpoint. Provider is informational;
+// an empty BaseURL disables transcription.
+type STTConfig struct {
+	Provider string `json:"provider,omitempty"` // phonon | whisper | openai | ""
+	BaseURL  string `json:"base_url,omitempty"` // e.g. http://127.0.0.1:8010/v1
+	Model    string `json:"model,omitempty"`    // e.g. phonon-2.5
+	APIKey   string `json:"api_key,omitempty"`
+	Language string `json:"language,omitempty"` // ISO code hint, e.g. es
+}
+
+// TTSConfig describes the speech output endpoint. An empty BaseURL disables
+// speech synthesis.
+type TTSConfig struct {
+	Provider string `json:"provider,omitempty"` // local | edge | openai | ""
+	BaseURL  string `json:"base_url,omitempty"` // e.g. http://127.0.0.1:8011/v1
+	Model    string `json:"model,omitempty"`
+	Voice    string `json:"voice,omitempty"` // e.g. sohee, es_es_f1
+	APIKey   string `json:"api_key,omitempty"`
+	Format   string `json:"format,omitempty"` // wav | mp3 | opus
 }
 
 // MarshalJSON implements custom JSON marshaling for Config
@@ -228,6 +259,51 @@ type OdooConfig struct {
 	AllowGroupMentions bool                `json:"allow_group_mentions" env:"ODOOCLAW_CHANNELS_ODOO_ALLOW_GROUP_MENTIONS"`
 	WebhookToken       string              `json:"webhook_token"        env:"ODOOCLAW_CHANNELS_ODOO_WEBHOOK_TOKEN"`
 	ReasoningChannelID string              `json:"reasoning_channel_id" env:"ODOOCLAW_CHANNELS_ODOO_REASONING_CHANNEL_ID"`
+	// Proactive configures the assistance engine that answers Odoo's "the user
+	// opened this screen; would you say something?". Off by default: an
+	// assistant that starts talking before anyone asked for it should be an
+	// explicit decision, not something a deploy switches on by accident.
+	Proactive ProactiveConfig `json:"proactive"`
+	// Pipeline configures the operational queue: a customer writes on a record
+	// and the bot observes, drafts or answers according to the Odoo pipeline.
+	// Off by default, like proactivity.
+	Pipeline PipelineConfig `json:"pipeline"`
+}
+
+// PipelineConfig configures the operational pipeline queue.
+type PipelineConfig struct {
+	// Enabled mounts POST /odooclaw/job and starts the queue.
+	Enabled bool `json:"enabled" env:"ODOOCLAW_ODOO_PIPELINE_ENABLED"`
+	// TimeoutSeconds bounds one job. 0 uses the queue default (2 minutes).
+	TimeoutSeconds int `json:"timeout_seconds" env:"ODOOCLAW_ODOO_PIPELINE_TIMEOUT_SECONDS"`
+	// FinishURL is the Odoo endpoint that applies a run's outcome. Empty derives
+	// it from ODOO_URL.
+	FinishURL string `json:"finish_url" env:"ODOOCLAW_ODOO_PIPELINE_FINISH_URL"`
+	// Multimodal reads pictures and voice notes before the agent answers.
+	// Off by default: without a model, the job runs with the text it has.
+	Multimodal MultimodalConfig `json:"multimodal"`
+}
+
+// MultimodalConfig points at an OpenAI-compatible model that accepts images
+// and audio (the LFM3 Omni family does both through the same endpoint).
+type MultimodalConfig struct {
+	Enabled        bool   `json:"enabled" env:"ODOOCLAW_ODOO_PIPELINE_MULTIMODAL_ENABLED"`
+	APIBase        string `json:"api_base" env:"ODOOCLAW_ODOO_PIPELINE_MULTIMODAL_API_BASE"`
+	APIKey         string `json:"api_key" env:"ODOOCLAW_ODOO_PIPELINE_MULTIMODAL_API_KEY"`
+	Model          string `json:"model" env:"ODOOCLAW_ODOO_PIPELINE_MULTIMODAL_MODEL"`
+	TimeoutSeconds int    `json:"timeout_seconds" env:"ODOOCLAW_ODOO_PIPELINE_MULTIMODAL_TIMEOUT_SECONDS"`
+}
+
+// ProactiveConfig configures the proactive assistance engine.
+type ProactiveConfig struct {
+	// Enabled mounts the signal endpoint. When false the engine is not built at
+	// all, so nothing is listening and nothing can be offered.
+	Enabled bool `json:"enabled" env:"ODOOCLAW_ODOO_PROACTIVE_ENABLED"`
+	// StorePath is the SQLite file holding the anti-nuisance state: who was
+	// already invited, cooldowns, daily counts. It MUST be on persistent storage
+	// — on a tmpfs a restart would re-invite every user, including those who
+	// already declined.
+	StorePath string `json:"store_path" env:"ODOOCLAW_ODOO_PROACTIVE_STORE_PATH"`
 }
 
 type ChannelsConfig struct {
@@ -443,16 +519,16 @@ type DevicesConfig struct {
 // specialized models (tool calling, summarization) instead of always
 // using the primary LLM.
 type MultimodelConfig struct {
-	Enabled    bool                    `json:"enabled"`
-	Classifier ClassifierConfig        `json:"classifier"`
-	Router     MultimodelRouterConfig  `json:"router"`
+	Enabled    bool                   `json:"enabled"`
+	Classifier ClassifierConfig       `json:"classifier"`
+	Router     MultimodelRouterConfig `json:"router"`
 }
 
 // ClassifierConfig configures the intent classifier model.
 type ClassifierConfig struct {
-	Endpoint string `json:"endpoint"`   // e.g. "http://n100:8080/v1"
-	APIKey   string `json:"api_key"`    // Often empty for local llama.cpp
-	Model    string `json:"model"`      // e.g. "local-model"
+	Endpoint string `json:"endpoint"` // e.g. "http://n100:8080/v1"
+	APIKey   string `json:"api_key"`  // Often empty for local llama.cpp
+	Model    string `json:"model"`    // e.g. "local-model"
 }
 
 // MultimodelRouterConfig configures model routing per intent.
@@ -464,32 +540,32 @@ type MultimodelRouterConfig struct {
 
 // ModelEndpointConfig describes a model endpoint for the multi-model pipeline.
 type ModelEndpointConfig struct {
-	Endpoint    string  `json:"endpoint"`     // e.g. "http://n100:8080/v1"
-	ModelID     string  `json:"model_id"`     // e.g. "qwen2.5-1.5b-lora"
+	Endpoint    string  `json:"endpoint"` // e.g. "http://n100:8080/v1"
+	ModelID     string  `json:"model_id"` // e.g. "qwen2.5-1.5b-lora"
 	MaxTokens   int     `json:"max_tokens"`
 	Temperature float64 `json:"temperature"`
 }
 
 type ProvidersConfig struct {
-	Anthropic     ProviderConfig       `json:"anthropic"`
-	OpenAI        OpenAIProviderConfig `json:"openai"`
-	LiteLLM       ProviderConfig       `json:"litellm"`
-	OpenRouter    ProviderConfig       `json:"openrouter"`
-	Groq          ProviderConfig       `json:"groq"`
-	Zhipu         ProviderConfig       `json:"zhipu"`
-	VLLM          ProviderConfig       `json:"vllm"`
-	Gemini        ProviderConfig       `json:"gemini"`
-	Nvidia        ProviderConfig       `json:"nvidia"`
-	Ollama        ProviderConfig       `json:"ollama"`
-	Moonshot      ProviderConfig       `json:"moonshot"`
-	ShengSuanYun  ProviderConfig       `json:"shengsuanyun"`
-	DeepSeek      ProviderConfig       `json:"deepseek"`
-	Cerebras      ProviderConfig       `json:"cerebras"`
-	VolcEngine    ProviderConfig       `json:"volcengine"`
-	GitHubCopilot ProviderConfig       `json:"github_copilot"`
-	Antigravity   ProviderConfig       `json:"antigravity"`
-	Qwen          ProviderConfig       `json:"qwen"`
-	Mistral       ProviderConfig       `json:"mistral"`
+	Anthropic     ProviderConfig       `json:"anthropic" envPrefix:"ODOOCLAW_PROVIDERS_ANTHROPIC_"`
+	OpenAI        OpenAIProviderConfig `json:"openai" envPrefix:"ODOOCLAW_PROVIDERS_OPENAI_"`
+	LiteLLM       ProviderConfig       `json:"litellm" envPrefix:"ODOOCLAW_PROVIDERS_LITELLM_"`
+	OpenRouter    ProviderConfig       `json:"openrouter" envPrefix:"ODOOCLAW_PROVIDERS_OPENROUTER_"`
+	Groq          ProviderConfig       `json:"groq" envPrefix:"ODOOCLAW_PROVIDERS_GROQ_"`
+	Zhipu         ProviderConfig       `json:"zhipu" envPrefix:"ODOOCLAW_PROVIDERS_ZHIPU_"`
+	VLLM          ProviderConfig       `json:"vllm" envPrefix:"ODOOCLAW_PROVIDERS_VLLM_"`
+	Gemini        ProviderConfig       `json:"gemini" envPrefix:"ODOOCLAW_PROVIDERS_GEMINI_"`
+	Nvidia        ProviderConfig       `json:"nvidia" envPrefix:"ODOOCLAW_PROVIDERS_NVIDIA_"`
+	Ollama        ProviderConfig       `json:"ollama" envPrefix:"ODOOCLAW_PROVIDERS_OLLAMA_"`
+	Moonshot      ProviderConfig       `json:"moonshot" envPrefix:"ODOOCLAW_PROVIDERS_MOONSHOT_"`
+	ShengSuanYun  ProviderConfig       `json:"shengsuanyun" envPrefix:"ODOOCLAW_PROVIDERS_SHENGSUANYUN_"`
+	DeepSeek      ProviderConfig       `json:"deepseek" envPrefix:"ODOOCLAW_PROVIDERS_DEEPSEEK_"`
+	Cerebras      ProviderConfig       `json:"cerebras" envPrefix:"ODOOCLAW_PROVIDERS_CEREBRAS_"`
+	VolcEngine    ProviderConfig       `json:"volcengine" envPrefix:"ODOOCLAW_PROVIDERS_VOLCENGINE_"`
+	GitHubCopilot ProviderConfig       `json:"github_copilot" envPrefix:"ODOOCLAW_PROVIDERS_GITHUB_COPILOT_"`
+	Antigravity   ProviderConfig       `json:"antigravity" envPrefix:"ODOOCLAW_PROVIDERS_ANTIGRAVITY_"`
+	Qwen          ProviderConfig       `json:"qwen" envPrefix:"ODOOCLAW_PROVIDERS_QWEN_"`
+	Mistral       ProviderConfig       `json:"mistral" envPrefix:"ODOOCLAW_PROVIDERS_MISTRAL_"`
 }
 
 // IsEmpty checks if all provider configs are empty (no API keys or API bases set)
@@ -527,17 +603,17 @@ func (p ProvidersConfig) MarshalJSON() ([]byte, error) {
 }
 
 type ProviderConfig struct {
-	APIKey         string `json:"api_key"                   env:"ODOOCLAW_PROVIDERS_{{.Name}}_API_KEY"`
-	APIBase        string `json:"api_base"                  env:"ODOOCLAW_PROVIDERS_{{.Name}}_API_BASE"`
-	Proxy          string `json:"proxy,omitempty"           env:"ODOOCLAW_PROVIDERS_{{.Name}}_PROXY"`
-	RequestTimeout int    `json:"request_timeout,omitempty" env:"ODOOCLAW_PROVIDERS_{{.Name}}_REQUEST_TIMEOUT"`
-	AuthMethod     string `json:"auth_method,omitempty"     env:"ODOOCLAW_PROVIDERS_{{.Name}}_AUTH_METHOD"`
-	ConnectMode    string `json:"connect_mode,omitempty"    env:"ODOOCLAW_PROVIDERS_{{.Name}}_CONNECT_MODE"` // only for Github Copilot, `stdio` or `grpc`
+	APIKey         string `json:"api_key"                   env:"API_KEY"`
+	APIBase        string `json:"api_base"                  env:"API_BASE"`
+	Proxy          string `json:"proxy,omitempty"           env:"PROXY"`
+	RequestTimeout int    `json:"request_timeout,omitempty" env:"REQUEST_TIMEOUT"`
+	AuthMethod     string `json:"auth_method,omitempty"     env:"AUTH_METHOD"`
+	ConnectMode    string `json:"connect_mode,omitempty"    env:"CONNECT_MODE"` // only for Github Copilot, `stdio` or `grpc`
 }
 
 type OpenAIProviderConfig struct {
 	ProviderConfig
-	WebSearch bool `json:"web_search" env:"ODOOCLAW_PROVIDERS_OPENAI_WEB_SEARCH"`
+	WebSearch bool `json:"web_search" env:"WEB_SEARCH"`
 }
 
 // ModelConfig represents a model-centric provider configuration.
@@ -578,6 +654,22 @@ type ModelConfig struct {
 	// of 128 tools; OdooClaw exposes 133+. When nil, the built-in default is
 	// used. Local small models are unaffected — their cap stays fixed at 5.
 	MaxCloudToolsInPrompt *int `json:"max_cloud_tools_in_prompt,omitempty"`
+
+	// MaxTools overrides every other cap, including the local-small-model
+	// heuristic. 0 means "no cap": every registered tool is sent to the model.
+	// Use it for local models that do native tool calling and can handle the
+	// full catalogue (the cap must never be the reason a tool is unreachable).
+	MaxTools *int `json:"max_tools,omitempty"`
+
+	// ToolMode pins how tool definitions are delivered: "native" sends the
+	// OpenAI tools array, "text" injects them as plain text in the system
+	// prompt. Empty (default) keeps the name-based heuristic.
+	ToolMode string `json:"tool_mode,omitempty"` // native | text | ""
+
+	// SupportsVision / SupportsAudio declare multimodal capability so the
+	// engine does not have to infer it from the model name.
+	SupportsVision *bool `json:"supports_vision,omitempty"`
+	SupportsAudio  *bool `json:"supports_audio,omitempty"`
 }
 
 // Validate checks if the ModelConfig has all required fields.
@@ -655,14 +747,70 @@ type MediaCleanupConfig struct {
 }
 
 type ToolsConfig struct {
-	AllowReadPaths  []string           `json:"allow_read_paths"  env:"ODOOCLAW_TOOLS_ALLOW_READ_PATHS"`
-	AllowWritePaths []string           `json:"allow_write_paths" env:"ODOOCLAW_TOOLS_ALLOW_WRITE_PATHS"`
-	Web             WebToolsConfig     `json:"web"`
-	Cron            CronToolsConfig    `json:"cron"`
-	Exec            ExecConfig         `json:"exec"`
-	Skills          SkillsToolsConfig  `json:"skills"`
-	MediaCleanup    MediaCleanupConfig `json:"media_cleanup"`
-	MCP             MCPConfig          `json:"mcp"`
+	AllowReadPaths  []string             `json:"allow_read_paths"  env:"ODOOCLAW_TOOLS_ALLOW_READ_PATHS"`
+	AllowWritePaths []string             `json:"allow_write_paths" env:"ODOOCLAW_TOOLS_ALLOW_WRITE_PATHS"`
+	Web             WebToolsConfig       `json:"web"`
+	Cron            CronToolsConfig      `json:"cron"`
+	Exec            ExecConfig           `json:"exec"`
+	Skills          SkillsToolsConfig    `json:"skills"`
+	MediaCleanup    MediaCleanupConfig   `json:"media_cleanup"`
+	MCP             MCPConfig            `json:"mcp"`
+	Selection       ToolsSelectionConfig `json:"selection"`
+	Claims          ClaimsGuardConfig    `json:"claims"`
+	History         ToolsHistoryConfig   `json:"history"`
+}
+
+// DefaultMaxHistoryMessages caps the conversation history sent to the model
+// when tools.history.max_messages is unset. A long chatter thread otherwise
+// overflows the context window and the run answers "Context window exceeded"
+// instead of the user.
+const DefaultMaxHistoryMessages = 40
+
+// ToolsHistoryConfig controls how much conversation history reaches the model.
+type ToolsHistoryConfig struct {
+	// MaxMessages is the most history messages kept per request, system
+	// prompt excluded. 0 means DefaultMaxHistoryMessages; a negative value
+	// disables the cap.
+	MaxMessages int `json:"max_messages" env:"ODOOCLAW_TOOLS_HISTORY_MAX_MESSAGES"`
+}
+
+// GetMaxMessages returns the effective history cap: the configured value, or
+// DefaultMaxHistoryMessages when it is unset.
+func (c ToolsHistoryConfig) GetMaxMessages() int {
+	if c.MaxMessages == 0 {
+		return DefaultMaxHistoryMessages
+	}
+	return c.MaxMessages
+}
+
+// ClaimsGuardConfig controls the veracity guard on the final answer. The guard
+// replaces (or annotates) an answer that claims a change the run never applied.
+type ClaimsGuardConfig struct {
+	// Guard enables the check. Unset means enabled: a nil value keeps the
+	// product rule on for configs that predate this field.
+	Guard *bool `json:"guard,omitempty" env:"ODOOCLAW_TOOLS_CLAIMS_GUARD"`
+}
+
+// Enabled reports the effective value of the guard.
+func (c ClaimsGuardConfig) Enabled() bool {
+	return c.Guard == nil || *c.Guard
+}
+
+// ToolsSelectionConfig controls the per-turn short tool list. The full
+// catalogue is always loaded in the registry; this only decides what is
+// shown to the model on each turn.
+type ToolsSelectionConfig struct {
+	// Mode is "dynamic" (short list per turn, the default) or "all"
+	// (every registered tool, the legacy behaviour).
+	Mode string `json:"mode" env:"ODOOCLAW_TOOLS_SELECTION_MODE"`
+	// MaxTools caps the short list. 0 means the built-in default (14).
+	MaxTools int `json:"max_tools" env:"ODOOCLAW_TOOLS_SELECTION_MAX_TOOLS"`
+	// Always lists tool names that must never be missing from the short
+	// list. find_tools is added automatically when registered.
+	Always []string `json:"always" env:"ODOOCLAW_TOOLS_SELECTION_ALWAYS"`
+	// Areas lists the workspace's active functional areas (accounting,
+	// sales, inventory...). When empty, tools are not filtered by area.
+	Areas []string `json:"areas" env:"ODOOCLAW_TOOLS_SELECTION_AREAS"`
 }
 
 type SkillsToolsConfig struct {
@@ -755,6 +903,7 @@ func LoadConfig(path string) (*Config, error) {
 	if err := env.Parse(cfg); err != nil {
 		return nil, err
 	}
+	cfg.ensureDefaultMCPServers()
 
 	// Migrate legacy channel config fields to new unified structures
 	cfg.migrateChannelConfigs()

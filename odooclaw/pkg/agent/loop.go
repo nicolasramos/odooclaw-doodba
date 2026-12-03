@@ -35,6 +35,7 @@ import (
 	"github.com/nicolasramos/odooclaw/pkg/skills"
 	"github.com/nicolasramos/odooclaw/pkg/state"
 	"github.com/nicolasramos/odooclaw/pkg/tools"
+	"github.com/nicolasramos/odooclaw/pkg/tools/selection"
 	"github.com/nicolasramos/odooclaw/pkg/utils"
 )
 
@@ -68,21 +69,6 @@ type processOptions struct {
 }
 
 const defaultResponse = "I've completed processing but have no response to give. Increase `max_tool_iterations` in config.json."
-
-// maxRepeatedToolCalls bounds how many times the exact same (tool, arguments)
-// pair may be executed in a single turn.
-//
-// Small local models get stuck re-issuing one call when that call keeps
-// failing: a schema mismatch or a bad model name makes the tool return an
-// error, and the model retries the identical call instead of changing
-// approach. Observed with the 4B model in the OdooClaw demo, which hammered
-// `odoo_count` with the same arguments until every iteration was gone and the
-// user got the useless defaultResponse above.
-//
-// Past this bound the call is not executed again and the model is told, in the
-// tool-result slot, that repeating it is pointless - which reliably makes it
-// stop and answer.
-const maxRepeatedToolCalls = 3
 
 func NewAgentLoop(
 	cfg *config.Config,
@@ -347,6 +333,18 @@ func (al *AgentLoop) Run(ctx context.Context) error {
 					}
 				}
 			}
+			if serverName := odooMCPServerName(mcpManager); serverName != "" {
+				// The generic odoo_write is too free-form for a small model:
+				// give it the common business operations with the search and
+				// the write already built.
+				for _, agentID := range agentIDs {
+					agent, ok := al.registry.GetAgent(agentID)
+					if !ok {
+						continue
+					}
+					agent.Tools.Register(tools.NewOdooSetLineQuantityTool(mcpManager, serverName))
+				}
+			}
 			logger.InfoCF("agent", "MCP tools registered successfully",
 				map[string]any{
 					"server_count":        len(servers),
@@ -497,7 +495,7 @@ func (al *AgentLoop) wireOdooAllowlistCacheResetter(mcpManager *mcp.Manager) {
 // odooMCPServerName returns the connected MCP server name for the Odoo MCP
 // (config may key it as "odoo-mcp" or "odoo-manager"), or "" if not connected.
 func odooMCPServerName(m *mcp.Manager) string {
-	for _, name := range []string{"odoo-mcp", "odoo-manager"} {
+	for _, name := range []string{"odoo-mcp", "odoo-manager", "odoo_manager", "odoo"} {
 		if _, ok := m.GetServer(name); ok {
 			return name
 		}
@@ -962,6 +960,37 @@ func (al *AgentLoop) runAgentLoop(
 	// 1. Update tool contexts
 	al.updateToolContexts(agent, opts.Channel, opts.ChatID)
 
+	// 1b. Deterministic STT path: if the message carries an attached voice note
+	// marker ("🎤 [Nota de voz: name (ID: N)]" injected by the mail_bot_odooclaw
+	// addon), transcribe it HERE and replace the marker-only message with the
+	// spoken text, so everything downstream (history, save, the LLM turn) works
+	// on the real question.
+	//
+	// This must run before BuildMessages and AddMessage. Routing it through the
+	// model does not work: the whisper-* tools are absent from its training set
+	// and with 135 registered tools the prompt cap (64) drops them from the list
+	// the model ever sees, so it pokes at the filesystem with exec until it
+	// exhausts max_tool_iterations and answers nothing.
+	//
+	// Same deterministic pattern as handleInvoiceAttachment (step 3b below).
+	if voiceID, ok := findVoiceAttachment(opts.UserMessage); ok {
+		if hasWhisperTools(agent) {
+			transcript, err := handleVoiceAttachment(ctx, agent, voiceID, opts)
+			if err == nil {
+				opts.UserMessage = transcript
+			} else {
+				logger.WarnCF("agent", "STT deterministic path failed, falling back to LLM",
+					map[string]any{
+						"attachment_id": voiceID,
+						"error":         err.Error(),
+					})
+			}
+		} else {
+			logger.WarnCF("agent", "Voice note received but no whisper tool is registered",
+				map[string]any{"attachment_id": voiceID})
+		}
+	}
+
 	// 2. Build messages (skip history for heartbeat)
 	var history []providers.Message
 	var summary string
@@ -1179,10 +1208,9 @@ func (al *AgentLoop) runLLMIteration(
 ) (string, int, error) {
 	iteration := 0
 	var finalContent string
-
-	// Fingerprint -> how many times this exact (tool, arguments) call has been
-	// issued in this turn. See maxRepeatedToolCalls.
-	toolCallCounts := make(map[string]int)
+	// outcomes keeps what the tools of this run really returned, so the final
+	// answer can be checked against actions the engine actually performed.
+	var outcomes []toolOutcome
 
 	for iteration < agent.MaxIterations {
 		iteration++
@@ -1196,27 +1224,47 @@ func (al *AgentLoop) runLLMIteration(
 
 		// Build tool definitions
 		providerToolDefs := agent.Tools.ToProviderDefs()
+		catalogueSize := len(providerToolDefs)
 
-		// Tool retrieval: when the tool set exceeds the provider's limit,
-		// select only the top-K most relevant tools for the current user query.
-		// Small local models (fine-tuned on ~5 tools per example) need a very
-		// tight cap. Cloud models (OpenAI, Anthropic) have a hard ceiling of
-		// 128 tools — when OdooClaw exposes 133+ tools, cloud providers reject
-		// the request with "array too long". Use a larger top-N for cloud to
-		// preserve coverage while staying under the provider limit. The cloud
-		// cap is configurable per model (max_cloud_tools_in_prompt).
-		// Local small models are unaffected — their cap stays fixed at 5.
-		isLocal := isLocalSmallModel(agent.Model)
-		maxTools := maxCloudToolsInPrompt
-		if agent.MaxCloudToolsInPrompt != nil {
-			maxTools = *agent.MaxCloudToolsInPrompt
-		}
-		if isLocal {
-			maxTools = maxLocalToolsInPrompt
-		}
-		if maxTools > 0 && len(providerToolDefs) > maxTools {
-			query := lastUserMessageText(messages)
-			providerToolDefs = retrieveRelevantTools(providerToolDefs, query, maxTools)
+		// Dynamic selection (tools.selection.mode=dynamic, the default):
+		// build the short list for this turn from the message, the recent
+		// tools and the workspace areas. The registry keeps the full
+		// catalogue, so a tool left out of the list can still be called by
+		// name and find_tools can search it.
+		//
+		// mode=all keeps the legacy path below untouched: the whole
+		// catalogue goes to the model, capped only when a per-model
+		// max_tools is configured.
+		if agent.ToolSelectionMode == selection.ModeDynamic {
+			// One telemetry line per turn, not per iteration; the
+			// selection still runs each iteration so tools used mid-turn
+			// pick up the recency bonus.
+			providerToolDefs = applyToolSelection(agent, providerToolDefs, messages, iteration == 1)
+		} else {
+			// Tool retrieval: when the tool set exceeds the provider's limit,
+			// select only the top-K most relevant tools for the current user query.
+			// Small local models (fine-tuned on ~5 tools per example) need a very
+			// tight cap. Cloud models (OpenAI, Anthropic) have a hard ceiling of
+			// 128 tools; when OdooClaw exposes 133+ tools, cloud providers reject
+			// the request with "array too long". Use a larger top-N for cloud to
+			// preserve coverage while staying under the provider limit. The cloud
+			// cap is configurable per model (max_cloud_tools_in_prompt).
+			// Local small models are unaffected; their cap stays fixed at 5.
+			isLocal := isLocalSmallModel(agent.Model)
+			maxTools := resolveMaxTools(agent, isLocal)
+			if maxTools > 0 && len(providerToolDefs) > maxTools {
+				query := lastUserMessageText(messages)
+				providerToolDefs = retrieveToolDefs(agent, providerToolDefs, query, maxTools)
+			}
+			if iteration == 1 {
+				logger.InfoCF("agent", "tool selection", map[string]any{
+					"agent_id":           agent.ID,
+					"mode":               selection.ModeAll,
+					"offered":            len(providerToolDefs),
+					"total":              catalogueSize,
+					"saved_schema_chars": 0,
+				})
+			}
 		}
 
 		// Log LLM request details
@@ -1287,10 +1335,7 @@ func (al *AgentLoop) runLLMIteration(
 			// config override (prompt_tools_in_text) wins over the heuristic:
 			// native-tool-calling fine-tunes (v26-native) need the native
 			// "tools" array to reach 100% exact-match tool calling.
-			useTextInjection := isLocalSmallModel(agent.Model)
-			if agent.PromptToolsInText != nil {
-				useTextInjection = *agent.PromptToolsInText
-			}
+			useTextInjection := resolveTextInjection(agent, isLocalSmallModel(agent.Model))
 			// NRA-413: Force temperature=0.0 for local small models to ensure
 			// deterministic tool calling. Fine-tuned 0.5B/1.5B models degrade
 			// quickly with non-zero temperature — even 0.1 introduces enough
@@ -1414,6 +1459,10 @@ func (al *AgentLoop) runLLMIteration(
 			// point include the tool results; the caller's copy does not
 			// (append may reallocate the backing array).
 			finalContent = addOdooRecordLinks(messages, finalContent)
+			// Veracity guard: never deliver a claim of work this run did not
+			// perform. Same placement as the link pass, for the same reason:
+			// outcomes were collected while the tools ran.
+			finalContent = al.guardFinalClaims(agent, opts, finalContent, outcomes)
 			logger.InfoCF("agent", "LLM response without tool calls (direct answer)",
 				map[string]any{
 					"agent_id":      agent.ID,
@@ -1501,34 +1550,6 @@ func (al *AgentLoop) runLLMIteration(
 				}
 			}
 
-			// Short-circuit a call the model keeps repeating verbatim. Executing
-			// it again cannot help - it already failed the same way - and on a
-			// small local model it is the difference between answering and
-			// burning every remaining iteration. Answering the model in the
-			// tool-result slot is what breaks the loop: it sees "you already
-			// asked this" and moves on.
-			fingerprint := tc.Name + "\x00" + string(argsJSON)
-			toolCallCounts[fingerprint]++
-			if toolCallCounts[fingerprint] > maxRepeatedToolCalls {
-				logger.WarnCF("agent", "Repeated identical tool call; not executing again", map[string]any{
-					"agent_id":  agent.ID,
-					"tool":      tc.Name,
-					"iteration": iteration,
-					"count":     toolCallCounts[fingerprint],
-				})
-				messages = append(messages, providers.Message{
-					Role:       "tool",
-					ToolCallID: tc.ID,
-					Content: fmt.Sprintf(
-						"You have already called %s with these exact arguments %d times and "+
-							"the result does not change. Do not call it again. Answer the "+
-							"user now with what you know, or explain briefly that you "+
-							"could not retrieve it.",
-						tc.Name, toolCallCounts[fingerprint]-1),
-				})
-				continue
-			}
-
 			toolResult := agent.Tools.ExecuteWithContext(
 				ctx,
 				tc.Name,
@@ -1590,6 +1611,14 @@ func (al *AgentLoop) runLLMIteration(
 			if contentForLLM == "" && toolResult.Err != nil {
 				contentForLLM = toolResult.Err.Error()
 			}
+
+			// Record the outcome before it becomes context: the claims guard
+			// needs the real name and payload of every dev tool call.
+			outcomes = append(outcomes, toolOutcome{
+				Name:    tc.Name,
+				Content: contentForLLM,
+				IsError: toolResult.IsError,
+			})
 
 			toolResultMsg := providers.Message{
 				Role:       "tool",
@@ -1731,8 +1760,8 @@ func (al *AgentLoop) rlmAutoCapture(agent *AgentInstance, toolName, content stri
 
 	if result != nil && !result.IsError {
 		logger.DebugCF("agent", "RLM: auto-captured tool output", map[string]any{
-			"tool":    toolName,
-			"key":     key,
+			"tool":        toolName,
+			"key":         key,
 			"content_len": len(content),
 		})
 	}
@@ -2461,6 +2490,45 @@ func extractParentPeer(msg bus.InboundMessage) *routing.RoutePeer {
 // 5 tools listed per example; more tools cause hallucination.
 const maxLocalToolsInPrompt = 5
 
+// resolveTextInjection decides how tool definitions reach the model.
+//
+// Precedence: tool_mode ("native"/"text") wins, then the prompt_tools_in_text
+// override, then the name-based heuristic. Keeping the order explicit stops a
+// model named like a local fine-tune from silently losing native tool calling.
+func resolveTextInjection(agent *AgentInstance, heuristic bool) bool {
+	if agent != nil {
+		switch strings.ToLower(strings.TrimSpace(agent.ToolMode)) {
+		case "native":
+			return false
+		case "text":
+			return true
+		}
+		if agent.PromptToolsInText != nil {
+			return *agent.PromptToolsInText
+		}
+	}
+	return heuristic
+}
+
+// resolveMaxTools decides how many tool definitions reach the model.
+// Precedence: an explicit per-model max_tools always wins, including a value
+// of 0 meaning "no cap" (the whole catalogue). Otherwise a per-model cloud cap,
+// then the local-small-model heuristic, then the built-in default. The cap must
+// never be the reason a registered tool is unreachable.
+func resolveMaxTools(agent *AgentInstance, isLocal bool) int {
+	if agent != nil && agent.MaxTools != nil {
+		return *agent.MaxTools
+	}
+	if agent != nil && agent.MaxCloudToolsInPrompt != nil {
+		return *agent.MaxCloudToolsInPrompt
+	}
+	// No cap by default: a tool the model cannot see is worse than a long
+	// prompt, and the retrieval already ranks the catalogue before it is sent.
+	// Cloud providers with a hard tool limit are handled where the request is
+	// built, not here.
+	return 0
+}
+
 // maxCloudToolsInPrompt caps how many tools are sent to cloud models
 // (OpenAI, Anthropic, etc.). Cloud providers have a hard limit of 128 tools;
 // OdooClaw exposes 133+ tools, so we cap at 64 to stay well under the limit
@@ -2488,6 +2556,55 @@ func lastUserMessageText(messages []providers.Message) string {
 		}
 	}
 	return ""
+}
+
+// retrieveToolDefs narrows a tool catalogue to the k most relevant definitions.
+//
+// It prefers the FTS5/BM25 engine attached to the registry (which indexes tool
+// names, descriptions and parameter names) because it beats keyword matching on
+// recall. The keyword scorer stays as the fallback for registries without an
+// index, and keeps the previous behaviour intact.
+func retrieveToolDefs(agent *AgentInstance, defs []providers.ToolDefinition, query string, k int) []providers.ToolDefinition {
+	if agent != nil && agent.Tools != nil {
+		if names := agent.Tools.RetrieveRelevant(query, "", k); len(names) > 0 {
+			if picked := filterToolDefsByName(defs, names, k); len(picked) > 0 {
+				return picked
+			}
+		}
+	}
+	return retrieveRelevantTools(defs, query, k)
+}
+
+// filterToolDefsByName returns the definitions whose name appears in names, in
+// the order given by names. When the retrieved list is shorter than k, the
+// remaining slots are filled with the next definitions in catalogue order so a
+// retrieval miss never shrinks the prompt.
+func filterToolDefsByName(defs []providers.ToolDefinition, names []string, k int) []providers.ToolDefinition {
+	byName := make(map[string]providers.ToolDefinition, len(defs))
+	for _, d := range defs {
+		byName[d.Function.Name] = d
+	}
+	out := make([]providers.ToolDefinition, 0, k)
+	seen := make(map[string]bool, k)
+	for _, n := range names {
+		if len(out) >= k {
+			break
+		}
+		if d, ok := byName[n]; ok && !seen[n] {
+			out = append(out, d)
+			seen[n] = true
+		}
+	}
+	for _, d := range defs {
+		if len(out) >= k {
+			break
+		}
+		if !seen[d.Function.Name] {
+			out = append(out, d)
+			seen[d.Function.Name] = true
+		}
+	}
+	return out
 }
 
 // retrieveRelevantTools selects the top-K tool definitions most relevant to the
@@ -2541,6 +2658,9 @@ func retrieveRelevantTools(defs []providers.ToolDefinition, query string, k int)
 	// not the generic odoo_create.
 	queryToolPairs := [][2]string{
 		{"saldo", "aging"}, {"saldo", "balance"}, {"saldo", "ar_ap"},
+		{"horas", "timesheet"}, {"reunion", "timesheet"}, {"imputar", "timesheet"},
+		{"ficha", "check_in"}, {"fichar", "check_in"}, {"entrada", "check_in"},
+		{"debemos", "pending"}, {"deuda", "pending"}, {"deudas", "pending"},
 		{"albaran", "receipt"}, {"recepcion", "receipt"}, {"receipt", "receipt"},
 		{"entrega", "delivery"}, {"entregas", "delivery"},
 		{"gasto", "expense"}, {"gastos", "expense"},

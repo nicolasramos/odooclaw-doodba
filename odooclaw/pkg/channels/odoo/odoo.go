@@ -59,14 +59,40 @@ type ChatterMessage struct {
 	Body   string `json:"body"`
 }
 
+// FlexInt accepts a number, null or a boolean, because the Odoo module sends
+// `author_user_id: ... or False` and a bare false used to fail the whole
+// webhook decode ("cannot unmarshal bool into ... of type int") before the
+// message was ever processed.
+type FlexInt int
+
+func (f *FlexInt) UnmarshalJSON(data []byte) error {
+	raw := strings.TrimSpace(string(data))
+	switch raw {
+	case "", "null", "false", "\"\"":
+		*f = 0
+		return nil
+	case "true":
+		*f = 0
+		return nil
+	}
+	// Odoo also ships numeric strings in some fields.
+	raw = strings.Trim(raw, `"`)
+	var n int
+	if err := json.Unmarshal([]byte(raw), &n); err != nil {
+		return err
+	}
+	*f = FlexInt(n)
+	return nil
+}
+
 type OdooWebhookPayload struct {
 	MessageID         int              `json:"message_id"`
 	Model             string           `json:"model"`
 	ResID             int              `json:"res_id"`
 	ReplyModel        string           `json:"reply_model"`
-	ReplyResID        int              `json:"reply_res_id"`
+	ReplyResID        FlexInt          `json:"reply_res_id"`
 	AuthorID          int              `json:"author_id"`
-	AuthorUserID      int              `json:"author_user_id"`
+	AuthorUserID      FlexInt          `json:"author_user_id"`
 	AuthorName        string           `json:"author_name"`
 	Body              string           `json:"body"`
 	IsDM              bool             `json:"is_dm"`
@@ -148,13 +174,14 @@ func (c *OdooChannel) Send(ctx context.Context, msg bus.OutboundMessage) error {
 		Message: utils.RemoveReasoning(msg.Content),
 	}
 
-	// Include reply token if one was registered for this chatID (single-use)
-	if token, ok := c.pendingTokens.LoadAndDelete(msg.ChatID); ok {
+	// Include reply token if one was registered for this chatID (single-use).
+	// Modules that authenticate the reply endpoint with a token send it; the
+	// public /odooclaw/reply endpoint accepts a reply without one.
+	// Keep the token: one inbound conversation can produce several replies
+	// (a chat answer plus a pipeline note). Deleting it here left the second
+	// reply without a token and Odoo rejected it with "Missing reply_token".
+	if token, ok := c.pendingTokens.Load(msg.ChatID); ok {
 		reply.ReplyToken = token.(string)
-	} else {
-		// No token — Odoo would reject this reply anyway, skip LLM cost
-		slog.Warn("No reply token for chatID, skipping send", "chatID", msg.ChatID)
-		return nil
 	}
 
 	jsonData, err := json.Marshal(reply)
@@ -181,7 +208,16 @@ func (c *OdooChannel) Send(ctx context.Context, msg bus.OutboundMessage) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		slog.Error("Odoo returned non-200 status", "status", resp.StatusCode)
+		// The body carries the reason ("Invalid or expired reply_token",
+		// "Unauthorized", ...). Without it a 403 during a live conversation is
+		// indistinguishable from a bad IP, a stale token or a missing one.
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		slog.Error("Odoo returned non-200 status",
+			"status", resp.StatusCode,
+			"model", reply.Model,
+			"res_id", reply.ResID,
+			"token_len", len(reply.ReplyToken),
+			"body", strings.TrimSpace(string(body)))
 		return fmt.Errorf("odoo api error: %d", resp.StatusCode)
 	}
 
@@ -256,15 +292,15 @@ func (c *OdooChannel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if replyModel == "" {
 		replyModel = payload.Model
 	}
-	replyResID := payload.ReplyResID
+	replyResID := int(payload.ReplyResID)
 	if replyResID <= 0 {
 		replyResID = payload.ResID
 	}
 	replyChatID := fmt.Sprintf("%s_%d", replyModel, replyResID)
 	hasPrivateReplyTarget := !payload.IsDM && payload.ReplyModel != "" && payload.ReplyResID > 0 &&
-		(payload.ReplyModel != payload.Model || payload.ReplyResID != payload.ResID)
+		(payload.ReplyModel != payload.Model || int(payload.ReplyResID) != payload.ResID)
 
-	senderNumericID := payload.AuthorUserID
+	senderNumericID := int(payload.AuthorUserID)
 	if senderNumericID <= 0 {
 		senderNumericID = payload.AuthorID
 	}
@@ -331,13 +367,13 @@ func (c *OdooChannel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Reject webhook if no reply token — Odoo did not generate one
-	if payload.ReplyToken == "" {
-		slog.Warn("Rejected Odoo webhook: missing reply_token", "model", payload.Model, "res_id", payload.ResID)
-		http.Error(w, "Missing reply_token", http.StatusBadRequest)
-		return
+	// Store the single-use reply token when the Odoo module generates one.
+	// Older modules expose a public /odooclaw/reply endpoint and send no
+	// token; those replies are still delivered.
+	if payload.ReplyToken != "" {
+		c.pendingTokens.Store(replyChatID, payload.ReplyToken)
+		slog.Info("Registered Odoo reply token", "chatID", replyChatID, "message_id", payload.MessageID)
 	}
-	c.pendingTokens.Store(replyChatID, payload.ReplyToken)
 
 	c.HandleMessage(r.Context(), peer, strconv.Itoa(payload.MessageID), senderID, replyChatID, content, mediaPaths, metadata, sender)
 

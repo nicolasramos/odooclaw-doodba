@@ -3,103 +3,17 @@ import sys
 from functools import lru_cache
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
 from odoo_mcp.config import DEFAULT_SEARCH_LIMIT
 from odoo_mcp.core.client import OdooClient
 from odoo_mcp.core.session import OdooSession
+from odoo_mcp.mcp_compat import FastMCP
 from odoo_mcp.observability.logging import get_logger
 from odoo_mcp.observability.metrics import measure_time
-from odoo_mcp.schemas.actions import OdooInvokeActionSchema
 from odoo_mcp.schemas.business import (
-    ApplyReportPatchSafeSchema,
-    ApplyViewPatchSafeSchema,
-    ApproveExpenseSchema,
-    AssistReportMigrationSchema,
-    AssistViewMigrationSchema,
-    BatchAssistReportMigrationSchema,
-    BatchAssistViewMigrationSchema,
-    CheckInSchema,
-    CheckOutSchema,
-    CloseActivityWithReasonSchema,
-    CloseContractLineSchema,
-    ConfirmSaleOrderSchema,
-    CreateActivitySchema,
-    CreateActivitySummarySchema,
-    CreateCalendarEventSchema,
-    CreateContractLineSchema,
-    CreateExpenseReportSchema,
-    CreateHelpdeskTicketFromPartnerSchema,
-    CreateHelpdeskTicketSchema,
-    CreateJournalEntrySchema,
-    CreateLeadSchema,
-    CreatePurchaseOrderSchema,
-    CreateSaleOrderSchema,
-    CreateTaskSchema,
-    CreateVendorBillFromOCRValidatedSchema,
-    CreateVendorInvoiceSchema,
-    DraftTicketEmailSchema,
-    FindAttendanceSchema,
-    FindMissingTimesheetsSchema,
-    FindMyTasksSchema,
-    FindPartnerSchema,
-    FindPendingInvoicesSchema,
-    FindSaleOrderSchema,
-    FindTaskSchema,
-    FindUnreconciledBankLinesSchema,
-    FindViewsByModelSchema,
-    GetARAPAgingSchema,
-    GetCapabilitiesSchema,
-    GetInvoiceSummarySchema,
-    GetModelSchemaSchema,
-    GetMyTodaySummarySchema,
-    GetPartnerSummarySchema,
-    GetProductStockSchema,
-    GetRecordSummarySchema,
-    GetReportTemplateSchema,
-    GetSaleOrderSummarySchema,
-    GetTaxSummarySchema,
-    GetViewByXmlIdSchema,
     InvoiceLineSchema,
     JournalEntryLineSchema,
-    ListPendingActivitiesSchema,
-    LogTaskTimesheetSchema,
-    LogTimesheetSchema,
-    MarkActivityDoneSchema,
-    NotifyPendingActionsSchema,
     POLineSchema,
-    PostChatterMessageSchema,
-    PostJournalEntrySchema,
-    PreviewReportPatchSchema,
-    PreviewViewPatchSchema,
-    ProposeReportPatchSchema,
-    ProposeViewPatchSchema,
-    ReconcileBankLineSchema,
-    RegisterInvoicePaymentSchema,
-    RegisterPaymentSchema,
-    ReplaceContractLineSchema,
-    RollbackPatchSafeSchema,
-    RunPeriodCloseChecksSchema,
     SOLineSchema,
-    ScanReportMigrationIssuesSchema,
-    ScanViewMigrationIssuesSchema,
-    SubmitExpenseReportSchema,
-    SuggestBankReconciliationSchema,
-    SuggestExpenseAccountAndTaxesSchema,
-    SuggestTimesheetFromAttendanceSchema,
-    TestViewCompilationSchema,
-    UpdateTaskSchema,
-    UpdateTaskStatusSchema,
-    ValidateReportPatchSchema,
-    ValidateVendorBillDuplicateSchema,
-    ValidateViewPatchSchema,
-    VisualizeReportPatchSchema,
-    VisualizeViewPatchSchema,
-)
-from odoo_mcp.schemas.records import (
-    OdooCreateSchema,
-    OdooReadSchema,
-    OdooSearchSchema,
-    OdooWriteSchema,
 )
 from odoo_mcp.services.accounting_service import (
     create_journal_entry,
@@ -117,12 +31,49 @@ from odoo_mcp.services.accounting_service import (
 )
 from odoo_mcp.services.calendar_service import create_calendar_event
 from odoo_mcp.services.crm_service import create_lead
+from odoo_mcp.services.delivery_service import attach_file_to_chat
 from odoo_mcp.services.hr_service import (
     find_attendance,
     log_task_timesheet,
     log_timesheet,
 )
-from odoo_mcp.services.inventory_service import get_product_stock
+from odoo_mcp.services.inventory_service import (
+    apply_inventory_adjustment,
+    check_lot_requirements,
+    create_internal_transfer,
+    explain_stock_forecast,
+    find_internal_transfers,
+    find_inventory_discrepancies,
+    find_lot_serial,
+    find_product,
+    find_purchase_receipts,
+    find_reordering_rules,
+    find_sale_deliveries,
+    find_stock_locations,
+    get_delivery_summary,
+    get_location_stock_summary,
+    get_logistics_capabilities,
+    get_lot_traceability,
+    get_product_stock,
+    get_product_stock_context,
+    get_product_summary,
+    get_product_supplier_info,
+    get_receipt_summary,
+    get_replenishment_suggestions,
+    get_stock_availability,
+    get_stock_moves,
+    get_transfer_summary,
+    match_delivery_to_sale_order,
+    match_receipt_to_purchase_order,
+    prepare_delivery_validation,
+    prepare_internal_transfer,
+    prepare_inventory_adjustment,
+    prepare_receipt_validation,
+    prepare_transfer_validation,
+    validate_delivery,
+    validate_receipt,
+    validate_transfer,
+)
 from odoo_mcp.services.invoice_service import (
     find_pending_invoices,
     get_invoice_summary,
@@ -192,6 +143,7 @@ def get_odoo_client() -> OdooClient:
         _logger.error("Missing mandatory Odoo environment variables.")
         sys.exit(1)
 
+    assert url is not None and db is not None and user is not None and pwd is not None
     session = OdooSession(url, db, user, pwd)
     session.authenticate()
     return OdooClient(session)
@@ -275,9 +227,7 @@ def get_resource_record_summary(model: str, id: str) -> str:
     client = get_odoo_client()
     import json
 
-    res = generic.odoo_get_record_summary(
-        client, client.odoo_session.get_uid(), model, int(id)
-    )
+    res = generic.odoo_get_record_summary(client, client.odoo_session.get_uid(), model, int(id))
     return json.dumps(res, indent=2)
 
 
@@ -312,50 +262,6 @@ def odoo_search(
 
 
 @mcp.tool()
-def odoo_search_read(
-    model: str,
-    domain: list | None = None,
-    limit: int = 80,
-    fields: list[str] | None = None,
-    sender_id: int | None = None,
-) -> list:
-    with measure_time("odoo_search_read"):
-        client = get_odoo_client()
-        return records.odoo_search_read(
-            client,
-            sender_id or client.odoo_session.get_uid(),
-            model,
-            domain or [],
-            fields,
-            limit,
-        )
-
-
-@mcp.tool()
-def odoo_count(
-    model: str,
-    domain: list | None = None,
-    sender_id: int | None = None,
-) -> int:
-    """Cuenta registros de un modelo Odoo que cumplen el domain y devuelve el
-    número EXACTO (search_count calculado por Odoo).
-
-    Usa SIEMPRE esta herramienta para preguntas de conteo (cuántos
-    clientes/facturas/pedidos/productos hay). NO cuentes a partir de los IDs
-    que devuelve odoo_search: las búsquedas van paginadas, así que el total
-    sale recortado al tamaño de página sin avisar. Con domain [] cuenta todos.
-    """
-    with measure_time("odoo_count"):
-        client = get_odoo_client()
-        return records.odoo_count(
-            client,
-            sender_id or client.odoo_session.get_uid(),
-            model,
-            domain or [],
-        )
-
-
-@mcp.tool()
 def odoo_read(
     model: str,
     ids: list[int],
@@ -370,6 +276,26 @@ def odoo_read(
             model,
             ids,
             fields,
+        )
+
+
+@mcp.tool()
+def odoo_search_read(
+    model: str,
+    domain: list | None = None,
+    limit: int = DEFAULT_SEARCH_LIMIT,
+    fields: list[str] | None = None,
+    sender_id: int | None = None,
+) -> list:
+    with measure_time("odoo_search_read"):
+        client = get_odoo_client()
+        return records.odoo_search_read(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            model,
+            domain or [],
+            fields,
+            limit,
         )
 
 
@@ -404,6 +330,46 @@ def odoo_write(
             model,
             ids,
             values,
+        )
+
+
+@mcp.tool()
+def odoo_attach_file_to_chat(
+    model: str,
+    res_id: int,
+    filename: str,
+    content_base64: str,
+    mimetype: str | None = None,
+    body: str | None = None,
+    sender_id: int | None = None,
+) -> dict:
+    """Deliver a generated file to the user as a real chatter attachment.
+
+    ALWAYS use this instead of printing a workspace path: a path such as
+    /opt/odooclaw/workspace/exports/report.xlsx exists only inside the gateway
+    and the user cannot open it. Pass the file's bytes base64-encoded, and the
+    user receives the file on the thread.
+
+    Args:
+        model: thread model, usually "discuss.channel"
+        res_id: thread id from the current chat (discuss.channel_19 -> 19)
+        filename: the name the user will see, e.g. "report.xlsx"
+        content_base64: base64 of the file's bytes (not a path)
+        mimetype: optional, e.g.
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        body: optional message text to post together with the file
+    """
+    with measure_time("odoo_attach_file_to_chat"):
+        client = get_odoo_client()
+        return attach_file_to_chat(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            model,
+            res_id,
+            filename=filename,
+            content_base64=content_base64,
+            mimetype=mimetype,
+            body=body,
         )
 
 
@@ -448,6 +414,14 @@ def odoo_get_partner_summary(
     partner_id: int,
     sender_id: int | None = None,
 ) -> dict:
+    """Summary of one partner: every field this instance fills in, plus open documents.
+
+    The field list is discovered from the instance (fields_get), so custom
+    fields, `mobile`, `street`, ... are included without anyone maintaining a
+    list; empty values are dropped. `financial_balance` only appears when
+    accounting is installed, and the document counts are null when `sale` /
+    `account` are not.
+    """
     with measure_time("odoo_get_partner_summary"):
         client = get_odoo_client()
         return partners.odoo_get_partner_summary(
@@ -526,6 +500,40 @@ def odoo_post_chatter_message(
             model,
             res_id,
             body,
+        )
+
+
+@mcp.tool()
+def odoo_get_task_stats(
+    project_id: int | None = None,
+    user_ids: list[int] | None = None,
+    sender_id: int | None = None,
+) -> dict:
+    """Get task statistics (open/closed, by stage). Use for "cuántas tareas pendientes/abiertas/cerradas", optionally filtered by project or users."""
+    with measure_time("odoo_get_task_stats"):
+        client = get_odoo_client()
+        return projects.odoo_get_task_stats(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            project_id,
+            user_ids,
+        )
+
+
+@mcp.tool()
+def odoo_find_tasks_for_user(
+    user_name: str,
+    limit: int = 20,
+    sender_id: int | None = None,
+) -> dict:
+    """Find tasks assigned to a user by name (e.g. "tareas de Juan Pérez"). Resolves the user and returns their tasks."""
+    with measure_time("odoo_find_tasks_for_user"):
+        client = get_odoo_client()
+        return projects.odoo_find_tasks_for_user(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            user_name,
+            limit,
         )
 
 
@@ -666,11 +674,40 @@ def odoo_get_sale_order_summary(
 
 
 @mcp.tool()
+def odoo_create_invoice_from_sale_order(
+    order_id: int,
+    invoice_date: str | None = None,
+    sender_id: int | None = None,
+) -> dict:
+    """Creates the customer invoice (factura de cliente) for a confirmed sale order.
+
+    Use this whenever the user asks to invoice an order. Do not use
+    odoo_create_vendor_invoice: that one is for supplier bills. The order must be
+    in state 'sale' or 'done' and not already invoiced.
+    """
+    with measure_time("odoo_create_invoice_from_sale_order"):
+        client = get_odoo_client()
+        return sales.odoo_create_invoice_from_sale_order(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            order_id,
+            invoice_date,
+        )
+
+
+@mcp.tool()
 def odoo_get_record_summary(
     model: str,
     res_id: int,
     sender_id: int | None = None,
 ) -> dict:
+    """Summary of one record of any model: the non-empty fields this instance exposes.
+
+    Fields come from fields_get on the running instance, not from a table, so
+    the summary covers every Odoo version and every custom module. When the
+    model does not exist here the answer is an error dict that points at
+    odoo_get_model_schema.
+    """
     with measure_time("odoo_get_record_summary"):
         client = get_odoo_client()
         return generic.odoo_get_record_summary(
@@ -698,12 +735,109 @@ def odoo_create_purchase_order(
 
 
 @mcp.tool()
+def odoo_find_purchase_order(
+    name: str | None = None,
+    partner_id: int | None = None,
+    state: str | None = None,
+    limit: int = DEFAULT_SEARCH_LIMIT,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_find_purchase_order"):
+        client = get_odoo_client()
+        return purchases.odoo_find_purchase_order(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            name,
+            partner_id,
+            state,
+            limit,
+        )
+
+
+@mcp.tool()
+def odoo_get_purchase_order_summary(
+    order_id: int,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_get_purchase_order_summary"):
+        client = get_odoo_client()
+        return purchases.odoo_get_purchase_order_summary(
+            client, sender_id or client.odoo_session.get_uid(), order_id
+        )
+
+
+@mcp.tool()
+def odoo_get_purchase_receipt_status(
+    purchase_order_id: int,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_get_purchase_receipt_status"):
+        client = get_odoo_client()
+        return purchases.odoo_get_purchase_receipt_status(
+            client, sender_id or client.odoo_session.get_uid(), purchase_order_id
+        )
+
+
+@mcp.tool()
+def odoo_get_purchase_invoice_status(
+    purchase_order_id: int,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_get_purchase_invoice_status"):
+        client = get_odoo_client()
+        return purchases.odoo_get_purchase_invoice_status(
+            client, sender_id or client.odoo_session.get_uid(), purchase_order_id
+        )
+
+
+@mcp.tool()
+def odoo_suggest_vendor_products(
+    partner_id: int,
+    query: str | None = None,
+    limit: int = DEFAULT_SEARCH_LIMIT,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_suggest_vendor_products"):
+        client = get_odoo_client()
+        return purchases.odoo_suggest_vendor_products(
+            client, sender_id or client.odoo_session.get_uid(), partner_id, query, limit
+        )
+
+
+@mcp.tool()
+def odoo_match_vendor_bill_to_purchase_order(
+    partner_id: int,
+    vendor_bill_number: str | None = None,
+    purchase_order_id: int | None = None,
+    ocr_payload: dict[str, Any] | None = None,
+    tolerance: float = 0.01,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_match_vendor_bill_to_purchase_order"):
+        client = get_odoo_client()
+        return purchases.odoo_match_vendor_bill_to_purchase_order(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            partner_id,
+            vendor_bill_number,
+            purchase_order_id,
+            ocr_payload,
+            tolerance,
+        )
+
+
+@mcp.tool()
 def odoo_create_vendor_invoice(
     partner_id: int,
     lines: list[InvoiceLineSchema],
     ref: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = True,
+    total_tolerance: float = 0.01,
+    vendor_create_policy: str = "propose_create",
+    confirm_partner_create: bool = False,
     sender_id: int | None = None,
-) -> int:
+) -> dict:
     with measure_time("odoo_create_vendor_invoice"):
         client = get_odoo_client()
         return accounting.odoo_create_vendor_invoice(
@@ -711,7 +845,12 @@ def odoo_create_vendor_invoice(
             sender_id or client.odoo_session.get_uid(),
             partner_id,
             [line.dict() for line in lines],
-            ref,
+            ref or "",
+            confirm,
+            dry_run,
+            total_tolerance,
+            vendor_create_policy,
+            confirm_partner_create,
         )
 
 
@@ -763,9 +902,7 @@ def odoo_get_invoice_summary(
     """Get complete details of a specific invoice (account.move), including lines."""
     with measure_time("odoo_get_invoice_summary"):
         client = get_odoo_client()
-        return get_invoice_summary(
-            client, sender_id or client.odoo_session.get_uid(), move_id
-        )
+        return get_invoice_summary(client, sender_id or client.odoo_session.get_uid(), move_id)
 
 
 @mcp.tool()
@@ -1049,6 +1186,576 @@ def odoo_create_lead(
             expected_revenue=expected_revenue,
             probability=probability,
             description=description,
+        )
+
+
+@mcp.tool()
+def odoo_find_product(
+    name: str | None = None,
+    default_code: str | None = None,
+    barcode: str | None = None,
+    category_id: int | None = None,
+    vendor_id: int | None = None,
+    limit: int = DEFAULT_SEARCH_LIMIT,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_find_product"):
+        client = get_odoo_client()
+        return find_product(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            name=name,
+            default_code=default_code,
+            barcode=barcode,
+            category_id=category_id,
+            vendor_id=vendor_id,
+            limit=limit,
+        )
+
+
+@mcp.tool()
+def odoo_get_product_summary(
+    product_id: int,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_get_product_summary"):
+        client = get_odoo_client()
+        return get_product_summary(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            product_id=product_id,
+        )
+
+
+@mcp.tool()
+def odoo_get_product_supplier_info(
+    product_id: int,
+    partner_id: int | None = None,
+    limit: int = DEFAULT_SEARCH_LIMIT,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_get_product_supplier_info"):
+        client = get_odoo_client()
+        return get_product_supplier_info(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            product_id=product_id,
+            partner_id=partner_id,
+            limit=limit,
+        )
+
+
+@mcp.tool()
+def odoo_get_product_stock_context(
+    product_id: int,
+    location_id: int | None = None,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_get_product_stock_context"):
+        client = get_odoo_client()
+        return get_product_stock_context(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            product_id=product_id,
+            location_id=location_id,
+        )
+
+
+@mcp.tool()
+def odoo_get_stock_availability(
+    product_ids: list[int],
+    location_id: int | None = None,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_get_stock_availability"):
+        client = get_odoo_client()
+        return get_stock_availability(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            product_ids=product_ids,
+            location_id=location_id,
+        )
+
+
+@mcp.tool()
+def odoo_get_logistics_capabilities(sender_id: int | None = None) -> dict:
+    with measure_time("odoo_get_logistics_capabilities"):
+        client = get_odoo_client()
+        return get_logistics_capabilities(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+        )
+
+
+@mcp.tool()
+def odoo_find_reordering_rules(
+    product_id: int | None = None,
+    location_id: int | None = None,
+    company_id: int | None = None,
+    low_stock_only: bool = False,
+    limit: int = 50,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_find_reordering_rules"):
+        client = get_odoo_client()
+        return find_reordering_rules(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            product_id,
+            location_id,
+            company_id,
+            low_stock_only,
+            limit,
+        )
+
+
+@mcp.tool()
+def odoo_get_replenishment_suggestions(
+    product_id: int | None = None,
+    location_id: int | None = None,
+    company_id: int | None = None,
+    limit: int = 50,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_get_replenishment_suggestions"):
+        client = get_odoo_client()
+        return get_replenishment_suggestions(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            product_id,
+            location_id,
+            company_id,
+            limit,
+        )
+
+
+@mcp.tool()
+def odoo_find_inventory_discrepancies(
+    product_id: int | None = None,
+    location_id: int | None = None,
+    company_id: int | None = None,
+    limit: int = 100,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_find_inventory_discrepancies"):
+        client = get_odoo_client()
+        return find_inventory_discrepancies(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            product_id,
+            location_id,
+            company_id,
+            limit,
+        )
+
+
+@mcp.tool()
+def odoo_prepare_inventory_adjustment(
+    quant_id: int,
+    counted_quantity: float,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_prepare_inventory_adjustment"):
+        client = get_odoo_client()
+        return prepare_inventory_adjustment(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            quant_id,
+            counted_quantity,
+        )
+
+
+@mcp.tool()
+def odoo_apply_inventory_adjustment(
+    quant_id: int,
+    counted_quantity: float,
+    confirm: bool = False,
+    dry_run: bool = True,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_apply_inventory_adjustment"):
+        client = get_odoo_client()
+        return apply_inventory_adjustment(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            quant_id,
+            counted_quantity,
+            confirm,
+            dry_run,
+        )
+
+
+@mcp.tool()
+def odoo_find_purchase_receipts(
+    purchase_order_id: int | None = None,
+    partner_id: int | None = None,
+    state: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = DEFAULT_SEARCH_LIMIT,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_find_purchase_receipts"):
+        client = get_odoo_client()
+        return find_purchase_receipts(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            purchase_order_id=purchase_order_id,
+            partner_id=partner_id,
+            state=state,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+        )
+
+
+@mcp.tool()
+def odoo_get_receipt_summary(
+    picking_id: int,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_get_receipt_summary"):
+        client = get_odoo_client()
+        return get_receipt_summary(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            picking_id=picking_id,
+        )
+
+
+@mcp.tool()
+def odoo_match_receipt_to_purchase_order(
+    picking_id: int,
+    purchase_order_id: int | None = None,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_match_receipt_to_purchase_order"):
+        client = get_odoo_client()
+        return match_receipt_to_purchase_order(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            picking_id=picking_id,
+            purchase_order_id=purchase_order_id,
+        )
+
+
+@mcp.tool()
+def odoo_prepare_receipt_validation(
+    picking_id: int,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_prepare_receipt_validation"):
+        client = get_odoo_client()
+        return prepare_receipt_validation(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            picking_id=picking_id,
+        )
+
+
+@mcp.tool()
+def odoo_validate_receipt(
+    picking_id: int,
+    confirm: bool = False,
+    dry_run: bool = True,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_validate_receipt"):
+        client = get_odoo_client()
+        return validate_receipt(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            picking_id=picking_id,
+            confirm=confirm,
+            dry_run=dry_run,
+        )
+
+
+@mcp.tool()
+def odoo_find_sale_deliveries(
+    sale_order_id: int | None = None,
+    partner_id: int | None = None,
+    state: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = DEFAULT_SEARCH_LIMIT,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_find_sale_deliveries"):
+        client = get_odoo_client()
+        return find_sale_deliveries(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            sale_order_id,
+            partner_id,
+            state,
+            date_from,
+            date_to,
+            limit,
+        )
+
+
+@mcp.tool()
+def odoo_get_delivery_summary(picking_id: int, sender_id: int | None = None) -> dict:
+    with measure_time("odoo_get_delivery_summary"):
+        client = get_odoo_client()
+        return get_delivery_summary(client, sender_id or client.odoo_session.get_uid(), picking_id)
+
+
+@mcp.tool()
+def odoo_match_delivery_to_sale_order(
+    picking_id: int,
+    sale_order_id: int | None = None,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_match_delivery_to_sale_order"):
+        client = get_odoo_client()
+        return match_delivery_to_sale_order(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            picking_id,
+            sale_order_id,
+        )
+
+
+@mcp.tool()
+def odoo_prepare_delivery_validation(picking_id: int, sender_id: int | None = None) -> dict:
+    with measure_time("odoo_prepare_delivery_validation"):
+        client = get_odoo_client()
+        return prepare_delivery_validation(
+            client, sender_id or client.odoo_session.get_uid(), picking_id
+        )
+
+
+@mcp.tool()
+def odoo_validate_delivery(
+    picking_id: int,
+    confirm: bool = False,
+    dry_run: bool = True,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_validate_delivery"):
+        client = get_odoo_client()
+        return validate_delivery(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            picking_id,
+            confirm,
+            dry_run,
+        )
+
+
+@mcp.tool()
+def odoo_find_internal_transfers(
+    state: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = DEFAULT_SEARCH_LIMIT,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_find_internal_transfers"):
+        client = get_odoo_client()
+        return find_internal_transfers(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            state,
+            date_from,
+            date_to,
+            limit,
+        )
+
+
+@mcp.tool()
+def odoo_find_lot_serial(
+    name: str | None = None,
+    product_id: int | None = None,
+    company_id: int | None = None,
+    limit: int = DEFAULT_SEARCH_LIMIT,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_find_lot_serial"):
+        client = get_odoo_client()
+        return find_lot_serial(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            name,
+            product_id,
+            company_id,
+            limit,
+        )
+
+
+@mcp.tool()
+def odoo_get_lot_traceability(lot_id: int, sender_id: int | None = None) -> dict:
+    with measure_time("odoo_get_lot_traceability"):
+        client = get_odoo_client()
+        return get_lot_traceability(client, sender_id or client.odoo_session.get_uid(), lot_id)
+
+
+@mcp.tool()
+def odoo_check_lot_requirements(picking_id: int, sender_id: int | None = None) -> dict:
+    with measure_time("odoo_check_lot_requirements"):
+        client = get_odoo_client()
+        return check_lot_requirements(
+            client, sender_id or client.odoo_session.get_uid(), picking_id
+        )
+
+
+@mcp.tool()
+def odoo_get_transfer_summary(picking_id: int, sender_id: int | None = None) -> dict:
+    with measure_time("odoo_get_transfer_summary"):
+        client = get_odoo_client()
+        return get_transfer_summary(client, sender_id or client.odoo_session.get_uid(), picking_id)
+
+
+@mcp.tool()
+def odoo_prepare_transfer_validation(picking_id: int, sender_id: int | None = None) -> dict:
+    with measure_time("odoo_prepare_transfer_validation"):
+        client = get_odoo_client()
+        return prepare_transfer_validation(
+            client, sender_id or client.odoo_session.get_uid(), picking_id
+        )
+
+
+@mcp.tool()
+def odoo_validate_transfer(
+    picking_id: int,
+    confirm: bool = False,
+    dry_run: bool = True,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_validate_transfer"):
+        client = get_odoo_client()
+        return validate_transfer(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            picking_id,
+            confirm,
+            dry_run,
+        )
+
+
+@mcp.tool()
+def odoo_prepare_internal_transfer(
+    location_id: int,
+    location_dest_id: int,
+    lines: list[dict[str, Any]],
+    picking_type_id: int | None = None,
+    origin: str | None = None,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_prepare_internal_transfer"):
+        client = get_odoo_client()
+        return prepare_internal_transfer(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            location_id,
+            location_dest_id,
+            lines,
+            picking_type_id,
+            origin,
+        )
+
+
+@mcp.tool()
+def odoo_create_internal_transfer(
+    location_id: int,
+    location_dest_id: int,
+    lines: list[dict[str, Any]],
+    picking_type_id: int | None = None,
+    origin: str | None = None,
+    confirm: bool = False,
+    dry_run: bool = True,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_create_internal_transfer"):
+        client = get_odoo_client()
+        return create_internal_transfer(
+            client,
+            sender_id or client.odoo_session.get_uid(),
+            location_id,
+            location_dest_id,
+            lines,
+            picking_type_id,
+            origin,
+            confirm,
+            dry_run,
+        )
+
+
+@mcp.tool()
+def odoo_find_stock_locations(
+    name: str | None = None,
+    usage: str | None = None,
+    limit: int = DEFAULT_SEARCH_LIMIT,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_find_stock_locations"):
+        client = get_odoo_client()
+        return find_stock_locations(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            name=name,
+            usage=usage,
+            limit=limit,
+        )
+
+
+@mcp.tool()
+def odoo_get_location_stock_summary(
+    location_id: int,
+    product_id: int | None = None,
+    limit: int = 100,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_get_location_stock_summary"):
+        client = get_odoo_client()
+        return get_location_stock_summary(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            location_id=location_id,
+            product_id=product_id,
+            limit=limit,
+        )
+
+
+@mcp.tool()
+def odoo_get_stock_moves(
+    product_id: int | None = None,
+    picking_id: int | None = None,
+    state: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = DEFAULT_SEARCH_LIMIT,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_get_stock_moves"):
+        client = get_odoo_client()
+        return get_stock_moves(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            product_id=product_id,
+            picking_id=picking_id,
+            state=state,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+        )
+
+
+@mcp.tool()
+def odoo_explain_stock_forecast(
+    product_id: int,
+    limit: int = 20,
+    sender_id: int | None = None,
+) -> dict:
+    with measure_time("odoo_explain_stock_forecast"):
+        client = get_odoo_client()
+        return explain_stock_forecast(
+            client=client,
+            sender_id=sender_id or client.odoo_session.get_uid(),
+            product_id=product_id,
+            limit=limit,
         )
 
 
@@ -1424,6 +2131,23 @@ def odoo_get_ar_ap_aging(
 
 
 @mcp.tool()
+def odoo_get_financial_snapshot(
+    company_id: int | None = None,
+    limit: int = 100,
+    sender_id: int | None = None,
+) -> dict:
+    """Financial situation snapshot: month sales/purchases + AR/AP aging + pending invoices. Use for "situación financiera del mes", "como estamos de dinero", "que me deben los clientes"."""
+    with measure_time("odoo_get_financial_snapshot"):
+        client = get_odoo_client()
+        return accounting.odoo_get_financial_snapshot(
+            client=client,
+            user_id=sender_id or client.odoo_session.get_uid(),
+            company_id=company_id,
+            limit=limit,
+        )
+
+
+@mcp.tool()
 def odoo_run_period_close_checks(
     period_start: str | None = None,
     period_end: str | None = None,
@@ -1553,6 +2277,9 @@ def odoo_create_vendor_bill_from_ocr_validated(
     dry_run: bool = True,
     company_id: int | None = None,
     allowed_company_ids: list[int] | None = None,
+    total_tolerance: float = 0.01,
+    vendor_create_policy: str = "propose_create",
+    confirm_partner_create: bool = False,
     sender_id: int | None = None,
 ) -> dict:
     with measure_time("odoo_create_vendor_bill_from_ocr_validated"):
@@ -1566,6 +2293,9 @@ def odoo_create_vendor_bill_from_ocr_validated(
             dry_run=dry_run,
             company_id=company_id,
             allowed_company_ids=allowed_company_ids,
+            total_tolerance=total_tolerance,
+            vendor_create_policy=vendor_create_policy,
+            confirm_partner_create=confirm_partner_create,
         )
 
 
@@ -1620,7 +2350,7 @@ def odoo_get_report_template(
 @mcp.tool()
 def odoo_scan_view_migration_issues(
     xmlid: str,
-    target_version: str | None = None,
+    target_version: str = "18.0",
     rule_sets: list[str] | None = None,
     sender_id: int | None = None,
 ) -> dict:
@@ -1638,7 +2368,7 @@ def odoo_scan_view_migration_issues(
 @mcp.tool()
 def odoo_scan_report_migration_issues(
     xmlid: str,
-    target_version: str | None = None,
+    target_version: str = "18.0",
     rule_sets: list[str] | None = None,
     sender_id: int | None = None,
 ) -> dict:
@@ -1657,7 +2387,7 @@ def odoo_scan_report_migration_issues(
 def odoo_propose_view_patch(
     xmlid: str,
     intent: str,
-    constraints: list[str] | None = None,
+    constraints: dict[str, Any] | None = None,
     sender_id: int | None = None,
 ) -> dict:
     with measure_time("odoo_propose_view_patch"):
@@ -1675,7 +2405,7 @@ def odoo_propose_view_patch(
 def odoo_propose_report_patch(
     xmlid: str,
     intent: str,
-    constraints: list[str] | None = None,
+    constraints: dict[str, Any] | None = None,
     sender_id: int | None = None,
 ) -> dict:
     with measure_time("odoo_propose_report_patch"):
@@ -1692,9 +2422,9 @@ def odoo_propose_report_patch(
 @mcp.tool()
 def odoo_validate_view_patch(
     base_view_xmlid: str,
-    patch: str,
+    patch: dict[str, Any],
     strict: bool = True,
-    target_version: str | None = None,
+    target_version: str = "18.0",
     sender_id: int | None = None,
 ) -> dict:
     with measure_time("odoo_validate_view_patch"):
@@ -1712,9 +2442,9 @@ def odoo_validate_view_patch(
 @mcp.tool()
 def odoo_validate_report_patch(
     report_xmlid: str,
-    patch: str,
+    patch: dict[str, Any],
     strict: bool = True,
-    target_version: str | None = None,
+    target_version: str = "18.0",
     sender_id: int | None = None,
 ) -> dict:
     with measure_time("odoo_validate_report_patch"):
@@ -1732,7 +2462,7 @@ def odoo_validate_report_patch(
 @mcp.tool()
 def odoo_preview_view_patch(
     base_view_xmlid: str,
-    patch: str,
+    patch: dict[str, Any],
     diff_format: str = "unified",
     sender_id: int | None = None,
 ) -> dict:
@@ -1750,7 +2480,7 @@ def odoo_preview_view_patch(
 @mcp.tool()
 def odoo_preview_report_patch(
     report_xmlid: str,
-    patch: str,
+    patch: dict[str, Any],
     diff_format: str = "unified",
     sender_id: int | None = None,
 ) -> dict:
@@ -1784,7 +2514,7 @@ def odoo_test_view_compilation(
 @mcp.tool()
 def odoo_apply_view_patch_safe(
     base_view_xmlid: str,
-    patch: str,
+    patch: dict[str, Any],
     strict: bool = True,
     confirm: bool = False,
     dry_run: bool = True,
@@ -1810,7 +2540,7 @@ def odoo_apply_view_patch_safe(
 @mcp.tool()
 def odoo_apply_report_patch_safe(
     report_xmlid: str,
-    patch: str,
+    patch: dict[str, Any],
     strict: bool = True,
     confirm: bool = False,
     dry_run: bool = True,
@@ -1854,9 +2584,9 @@ def odoo_rollback_patch_safe(
 @mcp.tool()
 def odoo_assist_view_migration(
     xmlid: str,
-    target_version: str | None = None,
-    intent: str | None = None,
-    constraints: list[str] | None = None,
+    target_version: str = "18.0",
+    intent: str = "migrate",
+    constraints: dict[str, Any] | None = None,
     strict: bool = True,
     include_compile_test: bool = True,
     sender_id: int | None = None,
@@ -1878,9 +2608,9 @@ def odoo_assist_view_migration(
 @mcp.tool()
 def odoo_assist_report_migration(
     xmlid: str,
-    target_version: str | None = None,
-    intent: str | None = None,
-    constraints: list[str] | None = None,
+    target_version: str = "18.0",
+    intent: str = "migrate",
+    constraints: dict[str, Any] | None = None,
     strict: bool = True,
     sender_id: int | None = None,
 ) -> dict:
@@ -1900,7 +2630,7 @@ def odoo_assist_report_migration(
 @mcp.tool()
 def odoo_visualize_view_patch(
     base_view_xmlid: str,
-    patch: str,
+    patch: dict[str, Any],
     diff_format: str = "unified",
     sender_id: int | None = None,
 ) -> dict:
@@ -1918,7 +2648,7 @@ def odoo_visualize_view_patch(
 @mcp.tool()
 def odoo_visualize_report_patch(
     report_xmlid: str,
-    patch: str,
+    patch: dict[str, Any],
     diff_format: str = "unified",
     sender_id: int | None = None,
 ) -> dict:
@@ -1936,9 +2666,9 @@ def odoo_visualize_report_patch(
 @mcp.tool()
 def odoo_batch_assist_view_migration(
     xmlids: list[str],
-    target_version: str | None = None,
-    intent: str | None = None,
-    constraints: list[str] | None = None,
+    target_version: str = "18.0",
+    intent: str = "migrate",
+    constraints: dict[str, Any] | None = None,
     strict: bool = True,
     include_compile_test: bool = True,
     continue_on_error: bool = True,
@@ -1962,9 +2692,9 @@ def odoo_batch_assist_view_migration(
 @mcp.tool()
 def odoo_batch_assist_report_migration(
     xmlids: list[str],
-    target_version: str | None = None,
-    intent: str | None = None,
-    constraints: list[str] | None = None,
+    target_version: str = "18.0",
+    intent: str = "migrate",
+    constraints: dict[str, Any] | None = None,
     strict: bool = True,
     continue_on_error: bool = True,
     sender_id: int | None = None,

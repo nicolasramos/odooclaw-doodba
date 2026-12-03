@@ -20,13 +20,16 @@ import (
 )
 
 type ContextBuilder struct {
-	workspace    string
-	skillsLoader *skills.SkillsLoader
-	memory       *MemoryStore
-	browser      browserContextResolver
-	contextWindowTokens int // max estimated tokens to keep from history (0 = unlimited)
-	toolResultMaxChars  int // max chars per tool result content (0 = unlimited)
+	workspace           string
+	skillsLoader        *skills.SkillsLoader
+	memory              *MemoryStore
+	knowledge           *KnowledgeStore
+	browser             browserContextResolver
+	contextWindowTokens int    // max estimated tokens to keep from history (0 = unlimited)
+	toolResultMaxChars  int    // max chars per tool result content (0 = unlimited)
+	maxHistoryMessages  int    // max messages kept from history, system prompt excluded (0 = default, <0 = unlimited)
 	model               string // agent model name, used to gate a minimal system prompt for local small models
+	toolMode            string // "native" | "text" | "" — pins the decision above the name heuristic
 
 	// Cache for system prompt to avoid rebuilding on every call.
 	// This fixes issue #607: repeated reprocessing of the entire context.
@@ -73,10 +76,25 @@ func NewContextBuilder(workspace string, contextWindowTokens, toolResultMaxChars
 		workspace:           workspace,
 		skillsLoader:        skills.NewSkillsLoader(workspace, globalSkillsDir, builtinSkillsDir),
 		memory:              NewMemoryStore(workspace),
+		knowledge:           NewKnowledgeStore(workspace),
 		browser:             browsercopilot.NewClientFromEnv(),
 		contextWindowTokens: contextWindowTokens,
 		toolResultMaxChars:  toolResultMaxChars,
+		maxHistoryMessages:  defaultMaxHistoryMessages,
 	}
+}
+
+// SetMaxHistoryMessages caps how many history messages reach the model per
+// request. Zero keeps defaultMaxHistoryMessages; a negative value disables the
+// cap.
+func (cb *ContextBuilder) SetMaxHistoryMessages(max int) {
+	cb.maxHistoryMessages = max
+}
+
+// Knowledge exposes the persistent knowledge store attached to this
+// context builder (NRA-3845).
+func (cb *ContextBuilder) Knowledge() *KnowledgeStore {
+	return cb.knowledge
 }
 
 // SetModel records the agent model name. Small local fine-tuned models
@@ -89,6 +107,15 @@ func (cb *ContextBuilder) SetModel(model string) {
 	cb.model = model
 }
 
+// SetToolMode pins how tool definitions are delivered for this agent, so the
+// prompt can follow the same decision: "native" keeps the full system prompt
+// and the OpenAI tools array, "text" switches to the minimal prompt because the
+// tools travel as plain text. Empty keeps the name-based heuristic.
+func (cb *ContextBuilder) SetToolMode(mode string) {
+	cb.toolMode = mode
+	cb.InvalidateCache()
+}
+
 // SaveRecipe stores a successful query→tool+args resolution in the
 // recipe store (always-on local memory) for reuse as few-shot context.
 func (cb *ContextBuilder) SaveRecipe(query, tool, args, channel, chatID, senderID string) {
@@ -97,9 +124,16 @@ func (cb *ContextBuilder) SaveRecipe(query, tool, args, channel, chatID, senderI
 	}
 }
 
-// isLocalSmallModel reports whether the model name refers to a small local
-// fine-tuned model that needs a minimal system prompt.
+// isLocalSmallModel reports whether the model needs a minimal system prompt.
+// An explicit tool_mode wins over the name heuristic; empty falls back to the
+// legacy substring match.
 func (cb *ContextBuilder) isLocalSmallModel() bool {
+	switch strings.ToLower(strings.TrimSpace(cb.toolMode)) {
+	case "native":
+		return false
+	case "text":
+		return true
+	}
 	lower := strings.ToLower(cb.model)
 	return strings.Contains(lower, "odooclaw") ||
 		strings.Contains(lower, "local") ||
@@ -117,6 +151,10 @@ func (cb *ContextBuilder) isLocalSmallModel() bool {
 func buildMinimalSystemPrompt() string {
 	return `Eres odooclaw, un asistente que gestiona Odoo ERP.
 
+` + promptDateContextShort(time.Now()) + `
+
+` + antiNarrationClauseShort + `
+
 Instrucciones:
 - Usa SIEMPRE una herramienta para realizar cualquier acción. No la describas ni la finjas.
 - Emite las tool calls con el formato <tool_call>{"name":"<herramienta>","arguments":"<JSON con los argumentos>"}</tool_call>.
@@ -133,12 +171,11 @@ Formato de respuesta con registros de Odoo:
 - Usa /odoo/contacts/{id} para res.partner y /odoo/<modelo>/{id} (puntos, p.ej. /odoo/account.move/42) para el resto.
 
 Conteo y búsqueda de registros:
-- ¿El usuario quiere CONTAR registros (clientes, facturas, pedidos...)? Usa SIEMPRE odoo_count sobre el modelo correcto (res.partner para clientes, account.move para facturas, sale.order para pedidos), con el domain que pida el usuario. Devuelve el número EXACTO de Odoo: repórtalo tal cual. NUNCA cuentes los ids de una búsqueda: van paginados y el total sale recortado.
-- Conteo SIN filtro del usuario: domain=[]. NO añadas filtros por tu cuenta (is_company, active, customer_rank): «clientes» NO significa «solo empresas». Solo filtra si el usuario lo dice. NO uses odoo_find_partner ni odoo_get_partner_summary para contar.
+- ¿El usuario quiere CONTAR registros (clientes, facturas, pedidos...)? Usa SIEMPRE la herramienta de búsqueda general con domain [] o el domain mínimo: odoo_search_read con domain=[] o el filtro pedido. NO uses odoo_find_partner ni odoo_get_partner_summary para contar.
 - ¿El usuario quiere BUSCAR/LISTAR registros? Usa odoo_search_read con el domain apropiado (nombre, estado, fechas...).
 - ¿El usuario quiere los datos de UN partner CONCRETO (por nombre, email o CIF)? Entonces SÍ usa odoo_find_partner o odoo_get_partner_summary con el identificador proporcionado.
 - REGLA: odoo_find_partner SOLO cuando el usuario da un identificador concreto de partner (nombre, email, CIF). NUNCA lo uses con campos vacíos ni para contar clientes.
-- No inventes un número: para conteos usa el valor de odoo_count; para listados, el resultado real de la herramienta.`
+- No inventes un número: responde basándote en el resultado real de la herramienta (longitud de la lista de ids o el campo count del resultado).`
 }
 
 func (cb *ContextBuilder) getIdentity() string {
@@ -180,6 +217,11 @@ func (cb *ContextBuilder) BuildSystemPrompt() string {
 
 	// Core identity section
 	parts = append(parts, cb.getIdentity())
+
+	// Date context and tool-call contract: both are cheap and prevent the two
+	// failure modes we keep measuring (invented dates, narrated calls).
+	parts = append(parts, promptDateContext(time.Now()))
+	parts = append(parts, antiNarrationClause)
 
 	// Bootstrap files
 	bootstrapContent := cb.LoadBootstrapFiles()
@@ -558,6 +600,16 @@ func (cb *ContextBuilder) buildDynamicContext(
 		fmt.Fprintf(&sb, "\n\n%s", relevantMemory)
 	}
 
+	// NRA-3845: inject top-N persistent knowledge-base entries relevant to
+	// the current message. Lives in the dynamic part because it changes per
+	// request; the KB itself is persistent on disk under the workspace.
+	if cb.knowledge != nil {
+		knowledgeCtx := cb.knowledge.BuildKnowledgeContext(currentMessage, 3)
+		if knowledgeCtx != "" {
+			fmt.Fprintf(&sb, "\n\n%s", knowledgeCtx)
+		}
+	}
+
 	browserContext := cb.getBrowserContext(channel, chatID, senderID)
 	if browserContext != "" {
 		fmt.Fprintf(&sb, "\n\n## Browser Context Usage\nThe user has explicitly shared their current browser tab with you for this conversation.\nTreat the Browser Context block below as what is currently visible on their screen.\nIf the user asks what you see on screen, answer from that Browser Context.\nWhen visible tables or list rows are present, use all listed rows and footer totals before asking the user for missing items.\nDo not say you cannot see the screen when Browser Context is present.\n\n%s", browserContext)
@@ -768,6 +820,11 @@ func (cb *ContextBuilder) BuildMessages(
 		})
 
 	history = sanitizeHistoryForProvider(history)
+	// Cap the number of messages first: a long chatter thread is what blows the
+	// context window, and dropping whole old turns is cheaper and safer than
+	// shrinking every result. Masking and the token window then work on what
+	// survives.
+	history = trimHistory(history, cb.maxHistoryMessages)
 	// Apply tool result masking first: tool outputs are the #1 cause of context
 	// overflow (60-80% of tokens). Mask before sliding window so token estimates
 	// reflect the actual payload size.
@@ -827,6 +884,86 @@ func maskToolResults(history []providers.Message, maxChars int) []providers.Mess
 		}
 	}
 	return result
+}
+
+// defaultMaxHistoryMessages is the history cap used when the configuration
+// leaves tools.history.max_messages unset.
+const defaultMaxHistoryMessages = 40
+
+// trimmedToolResult replaces the content of an old tool result once the
+// history was cut. The model still sees that the tool ran and produced
+// something, so the turn keeps its shape without paying for the payload.
+const trimmedToolResult = "tool result trimmed"
+
+// recentToolResultsKept is how many of the most recent tool results survive a
+// trim intact: the ones the current turn is still reasoning about.
+const recentToolResultsKept = 2
+
+// trimHistory keeps at most max history messages, oldest turns dropped first.
+// A leading system message is always kept (BuildMessages sends its own, but a
+// caller may hand a system prompt in through history). The cut never lands
+// inside a tool_call/tool_result pair: a tool result whose assistant turn was
+// dropped is dropped too, so the provider never sees an orphan.
+//
+// Once the history was cut, tool results older than the last
+// recentToolResultsKept are replaced by trimmedToolResult.
+func trimHistory(history []providers.Message, max int) []providers.Message {
+	if max < 0 || len(history) == 0 {
+		return history
+	}
+	if max == 0 {
+		max = defaultMaxHistoryMessages
+	}
+	lead := 0
+	for lead < len(history) && history[lead].Role == "system" {
+		lead++
+	}
+	if len(history)-lead <= max {
+		return history
+	}
+	cut := len(history) - max
+	// Advance past tool results whose assistant tool-call turn was dropped:
+	// half a pair breaks the providers that validate it.
+	for cut < len(history) && history[cut].ToolCallID != "" {
+		cut++
+	}
+	if cut >= len(history) {
+		// Nothing safe is left; keep the last user turn so the model still
+		// has the request it must answer.
+		for i := len(history) - 1; i >= lead; i-- {
+			if history[i].Role == "user" {
+				kept := make([]providers.Message, 0, lead+1)
+				kept = append(kept, history[:lead]...)
+				kept = append(kept, history[i])
+				return kept
+			}
+		}
+		return history[:lead]
+	}
+	trimmed := make([]providers.Message, 0, lead+len(history)-cut)
+	trimmed = append(trimmed, history[:lead]...)
+	trimmed = append(trimmed, history[cut:]...)
+	trimOldToolResults(trimmed, lead, recentToolResultsKept)
+	return trimmed
+}
+
+// trimOldToolResults replaces the content of every tool result except the last
+// keep with trimmedToolResult. It only touches the slice it is given, which
+// trimHistory built, so the caller's history is never mutated.
+func trimOldToolResults(messages []providers.Message, from, keep int) {
+	seen := 0
+	for i := len(messages) - 1; i >= from; i-- {
+		if messages[i].Role != "tool" {
+			continue
+		}
+		seen++
+		if seen <= keep {
+			continue
+		}
+		if messages[i].Content != trimmedToolResult {
+			messages[i].Content = trimmedToolResult
+		}
+	}
 }
 
 // charsPerToken is a rough heuristic (1 token ~= 4 chars for Latin scripts).

@@ -2,11 +2,58 @@ from odoo import http, SUPERUSER_ID
 from werkzeug.exceptions import HTTPException
 from odoo.http import request
 import json
-import time
 from markupsafe import Markup
 
 from ..utils.markdown_html import markdown_to_safe_html
 from . import security
+
+
+def _normalize_x2many_ids(value, field_name):
+    """Return a flat list of ints from an id field's payload.
+
+    Odoo's ``mail.thread.message_post`` validates ``attachment_ids`` (and
+    ``voice_ids``) as a literal list of ints and raises ``ValueError`` on
+    anything else — before the message exists. Measured on Odoo Server 17.0:
+
+        attachment_ids=[(6, 0, [48341])]  -> ValueError, nothing created
+        attachment_ids=[48341]            -> message created, attachment linked
+
+    Both shapes are natural for a caller to send: the x2many command form is how
+    every other m2m field is written, and it is what the OdooClaw MCP tool layer
+    produced. Accept either and hand `message_post` the flat form it requires,
+    so neither client has to know this Odoo-internal detail.
+    """
+    if value is None:
+        return []
+
+    # x2many command form: (6, 0, [ids]) / [6, 0, [ids]] — take the last element.
+    if (
+        isinstance(value, (list, tuple))
+        and len(value) == 3
+        and value[0] in (6, "6")
+        and isinstance(value[2], (list, tuple))
+    ):
+        value = value[2]
+
+    # A single command wrapped in a list, e.g. [[6, 0, [ids]]].
+    if (
+        isinstance(value, (list, tuple))
+        and len(value) == 1
+        and isinstance(value[0], (list, tuple))
+        and len(value[0]) == 3
+        and value[0][0] in (6, "6")
+    ):
+        value = value[0][2]
+
+    if isinstance(value, (list, tuple)):
+        return [int(v) for v in value]
+
+    if isinstance(value, int):
+        return [value]
+
+    raise ValueError(
+        "%s must be a list of ids or an x2many command, got %r" % (field_name, value)
+    )
 
 
 class OdooClawController(http.Controller):
@@ -81,11 +128,15 @@ class OdooClawController(http.Controller):
 
             # Add attachments if provided
             if attachment_ids:
-                post_values["attachment_ids"] = [(6, 0, attachment_ids)]
+                post_values["attachment_ids"] = _normalize_x2many_ids(
+                    attachment_ids, "attachment_ids"
+                )
 
             # Add voice metadata if provided (links attachments to voice player)
             if voice_metadata_ids:
-                post_values["voice_ids"] = [(6, 0, voice_metadata_ids)]
+                post_values["voice_ids"] = _normalize_x2many_ids(
+                    voice_metadata_ids, "voice_metadata_ids"
+                )
 
             # Perform action as the bot user to circumvent public access rights
             record = request.env[model_name].sudo().browse(res_id)
@@ -134,7 +185,7 @@ class OdooClawController(http.Controller):
         Payload:
         {
             "user_id": 5,
-            "model": "sale.order",
+            "model": "res.partner",
             "method": "create",
             "args": [[{...}]],
             "kwargs": {}
@@ -223,66 +274,9 @@ class OdooClawController(http.Controller):
                         result = result.ids
                 return request.make_json_response({"status": "ok", "result": result})
             except Exception as orm_error:
-                # Log the real exception before sanitizing the response. Without
-                # this the client only ever sees "Odoo ORM error" and the actual
-                # cause is unrecoverable from the logs - which is exactly how a
-                # 500 on search_read cost hours of guessing on the demo.
-                security._logger.exception(
-                    "call_kw_as_user ORM failure: model=%s method=%s user_id=%s: %s",
-                    model,
-                    method,
-                    user_id,
-                    orm_error,
-                )
                 return security.error_response("Odoo ORM error", status=500)
 
         except Exception as e:
             if isinstance(e, (http.Response, HTTPException)):
                 raise
             return security.log_exception(security._logger, "call_kw_as_user error")
-
-    @http.route(
-        "/odooclaw/demo_status", type="http", auth="public", methods=["GET"], csrf=False
-    )
-    def odooclaw_demo_status(self, **kwargs):
-        """Report when the public demo database will next be reset.
-
-        The demo is public, so the database is wiped and rebuilt from a pristine
-        template on a schedule (see odoo/demo-reset.sh). Visitors should be able
-        to see that up front rather than be surprised mid-session, so the web
-        client polls this and shows a countdown.
-
-        Deliberately public and read-only: it exposes no data, only the timer.
-        The schedule itself is written by the reset sidecar into a shared volume;
-        if that file is missing (older deployment, reset disabled) this reports
-        `available: false` instead of failing.
-        """
-        import os
-
-        schedule_path = os.environ.get(
-            "DEMO_SCHEDULE_FILE", "/shared/demo_schedule.json"
-        )
-        payload = {"available": False, "interval_hours": 0, "source": schedule_path}
-        try:
-            with open(schedule_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            now = int(time.time())
-            next_epoch = int(data.get("next_reset_epoch") or 0)
-            payload.update(
-                {
-                    "available": next_epoch > 0,
-                    "interval_hours": data.get("interval_hours", 0),
-                    "status": data.get("status", ""),
-                    "last_reset_epoch": int(data.get("last_reset_epoch") or 0),
-                    "next_reset_epoch": next_epoch,
-                    "seconds_until_reset": max(0, next_epoch - now) if next_epoch else 0,
-                    "server_time_epoch": now,
-                }
-            )
-        except FileNotFoundError:
-            # Reset sidecar not deployed or not started yet: not an error.
-            payload["status"] = "unknown"
-        except Exception:
-            security._logger.exception("could not read the demo reset schedule")
-            payload["status"] = "error"
-        return request.make_json_response(payload)
