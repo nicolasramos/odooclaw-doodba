@@ -79,7 +79,7 @@ services:
       # Modules the demo must have. Used by the entrypoint both for the first
       # init and for reconciling an existing database on every boot, so adding a
       # module here reaches databases that already exist.
-      ODOO_INIT_MODULES: ${ODOO_INIT_MODULES:-mail_bot_odooclaw,crm,sale_management,account,purchase,stock,contacts,hr_expense,hr,project}
+      ODOO_INIT_MODULES: ${ODOO_INIT_MODULES:-mail_bot_odooclaw,odooclaw_mcp,odooclaw_evolution,crm,sale_management,account,purchase,stock,contacts,hr_expense,hr,project}
     volumes:
       - odoo_filestore:/var/lib/odoo
       # Read-only view of the reset schedule, so the web client can show the
@@ -182,7 +182,7 @@ services:
       PGHOST: db
       PGUSER: odoo
       PGPASSWORD: ${PGPASSWORD:-odoopassword}
-      ODOO_INIT_MODULES: ${ODOO_INIT_MODULES:-mail_bot_odooclaw,crm,sale_management,account,purchase,stock,contacts,hr_expense,hr,project}
+      ODOO_INIT_MODULES: ${ODOO_INIT_MODULES:-mail_bot_odooclaw,odooclaw_mcp,odooclaw_evolution,crm,sale_management,account,purchase,stock,contacts,hr_expense,hr,project}
       # Hours between resets. 0 disables it.
       RESET_INTERVAL_HOURS: ${RESET_INTERVAL_HOURS:-24}
       # Reset immediately on boot as well as on the interval.

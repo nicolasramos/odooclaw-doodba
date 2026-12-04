@@ -1,3 +1,4 @@
+import json
 import logging
 from typing import Any, cast
 
@@ -92,8 +93,56 @@ class OdooClient:
         return self._do_post(endpoint, payload)
 
     def _do_post(self, endpoint: str, payload: dict) -> Any:
+        response = self._post_once(endpoint, payload)
+
+        # A reset replaces the database wholesale, which invalidates every
+        # session id. The cached session then looks authenticated locally but
+        # Odoo no longer knows it, and every call fails until the process is
+        # restarted - which is why the bot answered "internal server error"
+        # after a reset. Re-authenticate once and retry, so a reset costs one
+        # extra round-trip instead of breaking the demo until the next deploy.
+        if self._looks_like_stale_session(response):
+            _logger.warning(
+                "Odoo session rejected (likely invalidated by a database reset); "
+                "re-authenticating and retrying once"
+            )
+            self.odoo_session.authenticate()
+            response = self._post_once(endpoint, payload)
+
+        return self._parse(response)
+
+    @staticmethod
+    def _looks_like_stale_session(response: requests.Response) -> bool:
+        """True only when the response proves the *session* is gone.
+
+        This must be narrow. Retrying a request that failed for a real reason
+        would run it twice, and for a write that means duplicating the change.
+        So the retry is limited to the two unambiguous "log in again" signals:
+
+          * 401 with the controller's own wording, or
+          * a body that explicitly says the session is missing or expired.
+
+        A plain 500 is NOT included on purpose: Odoo answers 500 both when a
+        session died and when an ordinary ORM error occurred, and the two are
+        indistinguishable from here.
+        """
+        if response.status_code == 401:
+            return True
         try:
-            response = self.odoo_session.session.post(endpoint, json=payload, timeout=30)
+            body = response.json()
+        except ValueError:
+            return False
+        text = json.dumps(body).lower() if isinstance(body, dict) else str(body).lower()
+        return ("must be logged in" in text) or ("session" in text and "expired" in text)
+
+    def _post_once(self, endpoint: str, payload: dict) -> requests.Response:
+        try:
+            return self.odoo_session.session.post(endpoint, json=payload, timeout=30)
+        except requests.RequestException as exc:
+            raise OdooRPCError(f"RPC transport error: {exc}") from exc
+
+    def _parse(self, response: requests.Response) -> Any:
+        try:
             response.raise_for_status()
             result = response.json()
 

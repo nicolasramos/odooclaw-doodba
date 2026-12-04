@@ -20,6 +20,12 @@ USER root
 
 # OdooClaw Discuss bridge: intercepts Discuss messages and posts the webhook.
 COPY custom/src/private/mail_bot_odooclaw /mnt/extra-addons/mail_bot_odooclaw
+# mail_bot_odooclaw depends on odooclaw_mcp (the MCP endpoint whose tools are
+# server actions); without it the bot module cannot even install.
+COPY custom/src/private/odooclaw_mcp /mnt/extra-addons/odooclaw_mcp
+# OdooClaw Evolution: the ledger + /odooclaw_evolution/api endpoints the
+# gateway's dev_* tools call to edit views, fields, reports, ACLs and imports.
+COPY custom/src/private/odooclaw_evolution /mnt/extra-addons/odooclaw_evolution
 COPY demo-entrypoint.sh /usr/local/bin/demo-entrypoint.sh
 # Periodic demo reset. It runs as its own service (see docker-compose.demo.yaml)
 # but shares this image so there is a single build, and so `odoo` is on PATH for

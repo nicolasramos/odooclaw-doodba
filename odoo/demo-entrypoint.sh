@@ -84,6 +84,40 @@ if [ -n "${ODOOCLAW_REPLY_TOKEN:-}" ]; then
     done
 fi
 
+# Same shared secret, two more consumers:
+#   * `odooclaw.webhook_token` - the header the module puts on its outbound
+#     webhook to the gateway. The gateway only enforces its own
+#     `channels.odoo.webhook_token` when that one is set, so the two must be
+#     configured together or every inbound message is answered 401 and the bot
+#     goes silent.
+#   * `odooclaw_evolution.api_token` - what the gateway's dev_* tools
+#     (dev_view, dev_report, dev_acl, dev_import, ...) present as
+#     X-OdooClaw-Token on /odooclaw_evolution/api/*. Without it the endpoints
+#     answer 401 and the bot can read Odoo but never edit it.
+# `api_user_id` is the Odoo user the endpoints act as; 2 is the technical admin
+# the gateway itself authenticates as, so edits land with full rights and the
+# ledger records them under a real user.
+if [ -n "${ODOOCLAW_REPLY_TOKEN:-}" ]; then
+    for _ in $(seq 1 150); do
+        if schema_ready; then
+            PGPASSWORD="${PGPASSWORD:-odoopassword}" "${PSQL[@]}" -q -c \
+                "INSERT INTO ir_config_parameter (key, value, create_date, write_date, create_uid, write_uid)
+                 SELECT k, v, now(), now(), 1, 1
+                 FROM (VALUES
+                     ('odooclaw.webhook_token', '${ODOOCLAW_REPLY_TOKEN}'),
+                     ('odooclaw_evolution.api_token', '${ODOOCLAW_REPLY_TOKEN}'),
+                     ('odooclaw_evolution.api_user_id', '2')
+                 ) AS p(k, v)
+                 WHERE NOT EXISTS (SELECT 1 FROM ir_config_parameter i WHERE i.key = p.k);
+                 UPDATE ir_config_parameter SET value = '${ODOOCLAW_REPLY_TOKEN}', write_date = now()
+                 WHERE key IN ('odooclaw.webhook_token', 'odooclaw_evolution.api_token');" >/dev/null 2>&1 \
+                && echo "[demo-odoo-init] odooclaw.webhook_token and odooclaw_evolution api_token configured" \
+                && break
+        fi
+        sleep 2
+    done
+fi
+
 # Create the non-administrative demo login. The demo is handed out publicly, so
 # visitors get this account instead of `admin`: it can use Discuss (the whole
 # point) but has no access to Settings, Apps or anything administrative.
