@@ -1,0 +1,35 @@
+# Expected installed modules in every OdooClaw lab environment (NRA-6288, C3).
+# One module name per line; blank lines and '#' comments are ignored.
+# The same list applies to Odoo 16, 17 and 19.
+# Keep in sync with the -i list of lab/docker-compose.lab.yml (init service).
+
+# OdooClaw (13)
+odooclaw_mcp
+mail_bot_odooclaw
+mail_bot_odooclaw_account
+mail_bot_odooclaw_crm
+mail_bot_odooclaw_expense
+mail_bot_odooclaw_fleet
+mail_bot_odooclaw_helpdesk
+mail_bot_odooclaw_hr
+mail_bot_odooclaw_knowledge
+mail_bot_odooclaw_project
+mail_bot_odooclaw_purchase
+mail_bot_odooclaw_sale
+mail_bot_odooclaw_stock
+
+# Business (10)
+account
+l10n_es
+sale_management
+purchase
+stock
+crm
+hr
+project
+hr_expense
+fleet
+
+# OCA (2)
+helpdesk_mgmt
+document_knowledge
