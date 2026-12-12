@@ -54,7 +54,8 @@ echo
 echo "C1. Every port serves the Odoo login page with HTTP 200"
 for V in $VERSIONS; do
   P="$(port_for "$V")"
-  CODE="$(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://$HOST_IP:$P/web/login" || echo 000)"
+  CODE="$(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://$HOST_IP:$P/web/login" 2>/dev/null || true)"
+  CODE="${CODE:-000}"
   if [ "$CODE" = "200" ]; then
     ok "odoo $V http://$HOST_IP:$P/web/login -> $CODE"
   else
@@ -77,7 +78,7 @@ echo
 
 # ---------------------------------------------------------------- C3 --
 echo "C3. Installed module set matches lab/expected-modules.txt (no absences)"
-mapfile -t EXPECTED < <(grep -vE '^[[:space:]]*(#|$)' "$EXPECTED_FILE" | tr -d '[:space:]')
+mapfile -t EXPECTED < <(grep -vE '^[[:space:]]*(#|$)' "$EXPECTED_FILE" | tr -d ' \t\r')
 echo "  expected modules: ${#EXPECTED[@]}"
 for V in $VERSIONS; do
   INSTALLED="$(q "$V" "select name from ir_module_module where state='installed'")"
@@ -162,7 +163,8 @@ echo
 # ---------------------------------------------------------------- C8 --
 echo "C8. Environments recover on their own (restart policy + restart probe)"
 for V in $VERSIONS; do
-  POLICY="$(docker inspect -f '{{.Host.RestartPolicy.Name}}' "oclab$V-odoo" 2>/dev/null || echo missing)"
+  POLICY="$(docker inspect -f '{{.Host.RestartPolicy.Name}}' "oclab$V-odoo" 2>/dev/null | tr -d '\n' || true)"
+  POLICY="${POLICY:-missing}"
   if [ "$POLICY" = "unless-stopped" ]; then
     ok "odoo $V: oclab$V-odoo restart policy=unless-stopped"
   else
@@ -174,7 +176,8 @@ if [[ " $VERSIONS " == *" 19 "* ]]; then
     docker restart oclab19-odoo >/dev/null 2>&1
     CODE=000
     for _ in $(seq 1 45); do
-      CODE="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "http://$HOST_IP:18094/web/login" || echo 000)"
+      CODE="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "http://$HOST_IP:18094/web/login" 2>/dev/null || true)"
+      CODE="${CODE:-000}"
       [ "$CODE" = "200" ] && break
       sleep 2
     done
