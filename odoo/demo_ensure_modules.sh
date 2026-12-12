@@ -35,11 +35,16 @@ WANTED="${2:-}"
 # Modules this image ships are always wanted, whatever the dashboard's
 # ODOO_INIT_MODULES says: the image is the source of truth for its own addons,
 # and a module added here must reach a database that already exists.
-WANTED="${WANTED},${ODOO_SHIPPED_MODULES-mail_bot_odooclaw,odooclaw_mcp,odooclaw_evolution}"
+#
+# The area modules are included on purpose. Without them a fresh install has no
+# mail.odooclaw.area rows, and a pipeline cannot even be created by hand: its
+# area_id is required and one pipeline per area is enforced.
+SHIPPED_MODULES_DEFAULT="mail_bot_odooclaw,odooclaw_mcp,odooclaw_evolution,mail_bot_odooclaw_account,mail_bot_odooclaw_sale,mail_bot_odooclaw_crm,mail_bot_odooclaw_purchase,mail_bot_odooclaw_stock,mail_bot_odooclaw_hr,mail_bot_odooclaw_expense,mail_bot_odooclaw_project,mail_bot_odooclaw_fleet"
+WANTED="${WANTED},${ODOO_SHIPPED_MODULES-$SHIPPED_MODULES_DEFAULT}"
 
 # Modules shipped by this image whose code must match the database. Comma
 # separated; an empty value disables the upgrade pass.
-UPGRADE_WANTED="${ODOO_UPGRADE_MODULES-mail_bot_odooclaw,odooclaw_mcp,odooclaw_evolution}"
+UPGRADE_WANTED="${ODOO_UPGRADE_MODULES-$SHIPPED_MODULES_DEFAULT}"
 
 # Always query the target database: ir_module_module lives there, not in the
 # `postgres` maintenance database.

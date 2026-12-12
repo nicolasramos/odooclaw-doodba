@@ -8,8 +8,11 @@
 #   is also heavy (wkhtmltopdf + chromium + full pip set), which turns a demo
 #   build into a 15+ minute, failure-prone job.
 #
-# Demo scope: Odoo 18 + the OdooClaw Discuss bridge (`mail_bot_odooclaw`).
-# No OCA aggregation, no client private addons - keep the demo build fast.
+# Demo scope: Odoo 18 + the OdooClaw Discuss bridge (`mail_bot_odooclaw`) and
+# the proactive area modules, so the Settings screens are not empty on a fresh
+# install. No OCA aggregation, no client private addons - keep the demo build
+# fast. `helpdesk` and `knowledge` are deliberately absent: they need OCA
+# `helpdesk_mgmt` and `document_page`, which this image does not carry.
 #
 # Build context is ./odoo (see docker-compose.demo.yaml), so paths below are
 # relative to that directory.
@@ -22,9 +25,9 @@ USER root
 #   mail_bot_odooclaw   Discuss bridge: intercepts mentions and posts the webhook
 #   odooclaw_mcp        MCP endpoint served by Odoo (dependency of the bridge)
 #   odooclaw_evolution  ledger + hot metadata changes (the dev_* tools' Odoo side)
-COPY custom/src/private/mail_bot_odooclaw /mnt/extra-addons/mail_bot_odooclaw
-COPY custom/src/private/odooclaw_mcp /mnt/extra-addons/odooclaw_mcp
-COPY custom/src/private/odooclaw_evolution /mnt/extra-addons/odooclaw_evolution
+#   mail_bot_odooclaw_* one module per area: seeds mail.odooclaw.area rows so
+#                       proactive assistance has something to resolve
+COPY custom/src/private/ /mnt/extra-addons/
 COPY demo-entrypoint.sh /usr/local/bin/demo-entrypoint.sh
 # Periodic demo reset. It runs as its own service (see docker-compose.demo.yaml)
 # but shares this image so there is a single build, and so `odoo` is on PATH for
