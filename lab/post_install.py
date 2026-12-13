@@ -45,6 +45,24 @@ def fail(msg):
     return 1
 
 
+def remove_company_records(env, model_name, company, flag):
+    """Delete the company's records of model_name; return how many.
+
+    Version-resilient: models absent from the registry (KeyError) are
+    skipped — e.g. hr.expense.sheet was removed in Odoo 19 (expenses now
+    attach directly to account.move), measured on oclab19-post.
+    """
+    try:
+        model = env[model_name].sudo().with_context(active_test=False)
+    except KeyError:
+        print("post_install: model %s not present on this Odoo version; skipped" % model_name)
+        return 0
+    records = model.search([("company_id", "child_of", company.id)])
+    if records:
+        records.with_context({flag: True}).unlink()
+    return len(records)
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: post_install.py <database>")
@@ -137,25 +155,21 @@ def main():
                     # set-null (auto-cleared: sale_order, bank statements,
                     # stock locations, res.company fields) or deleted earlier
                     # in the loader's own order (moves, fiscal positions).
-                    sheets = env["hr.expense.sheet"].sudo().with_context(
-                        active_test=False
-                    ).search([("company_id", "child_of", company.id)])
-                    if sheets:
-                        sheets.with_context(
-                            {MODULE_UNINSTALL_FLAG: True}
-                        ).unlink()
+                    n_sheets = remove_company_records(
+                        env, "hr.expense.sheet", company, MODULE_UNINSTALL_FLAG
+                    )
+                    if n_sheets:
                         print(
                             "post_install: removed %s expense sheets of company %s (FK blocker for the journal wipe)"
-                            % (len(sheets), company.id)
+                            % (n_sheets, company.id)
                         )
-                    moves = env["account.move"].sudo().with_context(
-                        active_test=False
-                    ).search([("company_id", "child_of", company.id)])
-                    if moves:
-                        moves.with_context({MODULE_UNINSTALL_FLAG: True}).unlink()
+                    n_moves = remove_company_records(
+                        env, "account.move", company, MODULE_UNINSTALL_FLAG
+                    )
+                    if n_moves:
                         print(
                             "post_install: removed %s moves of company %s to "
-                            "allow a clean chart load" % (len(moves), company.id)
+                            "allow a clean chart load" % (n_moves, company.id)
                         )
                     env["account.chart.template"].try_loading(
                         CHART_CODE_17_19, company, install_demo=False
