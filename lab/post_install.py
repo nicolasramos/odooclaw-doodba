@@ -107,6 +107,31 @@ def main():
                     )
             else:
                 if company.chart_template != CHART_CODE_17_19:
+                    # The main demo company arrives with a generic chart AND
+                    # demo journal entries. account.chart.template._load only
+                    # wipes a company's accounting data when it has no entries
+                    # yet (or the account module is flagged demo); otherwise
+                    # loading es_pymes collides with the existing accounts and
+                    # raises ValidationError ("more than one account with
+                    # Current Year Earnings as type": generic 999999 vs
+                    # es_pymes 129000 — measured on oclab17, odoo 17.0).
+                    # Remove the company's moves first — with the same
+                    # _force_unlink context the loader itself uses — so the
+                    # official clean-install path runs. Lab databases are
+                    # throwaway; sibling demo companies (parent_id empty) keep
+                    # their own charts and entries.
+                    from odoo.addons.base.models.ir_model import (
+                        MODULE_UNINSTALL_FLAG,
+                    )
+                    moves = env["account.move"].sudo().with_context(
+                        active_test=False
+                    ).search([("company_id", "child_of", company.id)])
+                    if moves:
+                        moves.with_context({MODULE_UNINSTALL_FLAG: True}).unlink()
+                        print(
+                            "post_install: removed %s moves of company %s to "
+                            "allow a clean chart load" % (len(moves), company.id)
+                        )
                     env["account.chart.template"].try_loading(
                         CHART_CODE_17_19, company, install_demo=False
                     )
