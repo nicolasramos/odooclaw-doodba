@@ -15,6 +15,9 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
 
+# Same as up.sh: the compose file needs an explicit name.
+export COMPOSE_FILE=docker-compose.lab.yml
+
 PURGE=0
 if [ "${1:-}" = "--purge" ]; then
   PURGE=1

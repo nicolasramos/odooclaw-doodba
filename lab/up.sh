@@ -25,6 +25,11 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
 
+# The compose file is not named compose.yaml/docker-compose.yml, so every
+# compose invocation must point at it explicitly (COMPOSE_FILE covers all
+# of them; see lab/README.md).
+export COMPOSE_FILE=docker-compose.lab.yml
+
 MIN_FREE_GB=8        # abort a version install below this free space on /
 INIT_TIMEOUT_S=1500  # per-version module installation budget (25 min)
 POST_TIMEOUT_S=300   # post-install configuration budget
