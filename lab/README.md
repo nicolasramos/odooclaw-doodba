@@ -64,9 +64,11 @@ lab/verify.sh         # check criteria C1-C6, C8, C10, C11 with measured numbers
 lab/verify.sh 19      # same, only for version 19
 ```
 
-`up.sh` is idempotent: if database `oclabXX` already exists it skips
-init/post-install and only makes sure the web server is up. Installations
-always run one version at a time (4 vCPU host).
+`up.sh` is idempotent: if the lab modules are already installed in
+database `oclabXX` it skips init/post-install and only makes sure the web
+server is up (an empty database created by `POSTGRES_DB` on a fresh volume
+does not count as installed). Installations always run one version at a
+time (4 vCPU host).
 
 Reset one environment from scratch:
 

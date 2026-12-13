@@ -3,8 +3,9 @@
 #
 # Usage: lab/up.sh <16|17|19|all>
 #
-# Idempotent: an environment whose database already exists is not
-# reinstalled (init/post are skipped and the web server is (re)asserted).
+# Idempotent: an environment whose lab modules are already installed is
+# not reinstalled (init/post are skipped and the web server is
+# (re)asserted). An empty database left by POSTGRES_DB does not count.
 # Versions are always installed one after another, never in parallel
 # (the test host has 4 vCPU).
 #
@@ -82,10 +83,16 @@ free_gb() {
   df -BG --output=avail / 2>/dev/null | tail -1 | tr -dc '0-9' || echo 0
 }
 
-db_exists() { # db_exists <version>
+db_exists() { # db_exists <version> — true only when Odoo actually installed the lab
+  # NOTE: the postgres service creates an EMPTY database oclabXX on first
+  # start (POSTGRES_DB), so checking pg_database alone is not enough: a
+  # fresh volume would look "already present" and init would be skipped,
+  # leaving the web server on an empty database. Require the lab modules
+  # to be installed (missing table => psql errors => empty output => false).
   docker ps -q -f "name=^oclab$1-pg$" | grep -q . || return 1
-  docker exec "oclab$1-pg" psql -U odoo -d postgres -tAc \
-    "select 1 from pg_database where datname = 'oclab$1'" 2>/dev/null | grep -q 1
+  docker exec "oclab$1-pg" psql -U odoo -d "oclab$1" -tAc \
+    "select count(*) from ir_module_module where state='installed' and name in ('odooclaw_mcp','mail_bot_odooclaw')" \
+    2>/dev/null | grep -qx 2
 }
 
 wait_pg_healthy() { # wait_pg_healthy <version>
