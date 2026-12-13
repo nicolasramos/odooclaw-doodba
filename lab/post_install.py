@@ -22,6 +22,7 @@ for the registry addons path.
 Exit code 0 on success, 1 on failure; every step prints what it measured
 or changed so the run log is self-explanatory.
 """
+import contextlib
 import os
 import sys
 import time
@@ -60,7 +61,12 @@ def main():
         "--addons-path", addons_path,
     ])
 
-    with odoo.api.Environment.manage():
+    # Environment.manage() exists on Odoo 16 but was removed on 17+; the
+    # Registry + cursor pattern below works on every version, so use
+    # manage() only when the image still provides it.
+    manage = getattr(odoo.api.Environment, "manage", None)
+    env_ctx = manage() if callable(manage) else contextlib.nullcontext()
+    with env_ctx:
         registry = odoo.modules.registry.Registry(db)
         with registry.cursor() as cr:
             env = odoo.api.Environment(cr, odoo.SUPERUSER_ID, {})
@@ -158,6 +164,14 @@ def main():
                     chart,
                 )
             )
+
+            # Sentinel for lab/up.sh: post-install configuration completed.
+            # up.sh uses it (together with the installed-module check) to
+            # decide what a re-run may skip; see the post_done() function.
+            env["ir.config_parameter"].sudo().set_param(
+                "oclab.lab_post_install", "done"
+            )
+            print("post_install: marker oclab.lab_post_install=done set")
     return 0
 
 
