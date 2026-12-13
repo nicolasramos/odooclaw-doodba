@@ -13,11 +13,14 @@ the per-version addons trees read-only. The existing Odoo 18 doodba stack
 
 ## Environments
 
-| Version | URL                     | Port  | Containers                          | Database | Volume        |
-| ------- | ----------------------- | ----- | ----------------------------------- | -------- | ------------- |
-| 16.0    | http://192.168.1.21:18092 | 18092 | `oclab16-odoo` / `oclab16-pg`       | `oclab16`| `oclab16-data`|
-| 17.0    | http://192.168.1.21:18093 | 18093 | `oclab17-odoo` / `oclab17-pg`       | `oclab17`| `oclab17-data`|
-| 19.0    | http://192.168.1.21:18094 | 18094 | `oclab19-odoo` / `oclab19-pg`       | `oclab19`| `oclab19-data`|
+| Version | URL                     | Port  | Containers                          | Database | Volume (docker)          |
+| ------- | ----------------------- | ----- | ----------------------------------- | -------- | ------------------------ |
+| 16.0    | http://192.168.1.21:18092 | 18092 | `oclab16-odoo` / `oclab16-pg`       | `oclab16`| `oclab_oclab16-data`     |
+| 17.0    | http://192.168.1.21:18093 | 18093 | `oclab17-odoo` / `oclab17-pg`       | `oclab17`| `oclab_oclab17-data`     |
+| 19.0    | http://192.168.1.21:18094 | 18094 | `oclab19-odoo` / `oclab19-pg`       | `oclab19`| `oclab_oclab19-data`     |
+
+(The volume names carry the compose project prefix `oclab_`; `down.sh
+--purge` removes them.)
 
 Each environment also has one-shot services `oclabXX-init` (module
 installation) and `oclabXX-post` (Spanish chart of accounts + guaranteed
