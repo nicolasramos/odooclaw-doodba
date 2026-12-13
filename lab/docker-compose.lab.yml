@@ -305,3 +305,16 @@ volumes:
   oclab16-data:
   oclab17-data:
   oclab19-data:
+
+networks:
+  default:
+    name: oclab-net
+    ipam:
+      driver: default
+      config:
+        # mini-7192 runs 90+ containers and its docker address pools are
+        # fully subnetted (every 172.18-31/16 and 192.168.x/20 is taken),
+        # so automatic allocation fails. 10.66.0.0/24 is free there (no
+        # 10.x host route, no docker network). Override with LAB_SUBNET if
+        # the lab moves to another host.
+        - subnet: ${LAB_SUBNET:-10.66.0.0/24}

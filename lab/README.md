@@ -100,6 +100,14 @@ docker volume prune -f     # volumes no container references
 df -h /
 ```
 
+## Network
+
+All lab containers share one bridge network (`oclab-net`, subnet
+`10.66.0.0/24` by default). The test host's docker address pools are
+fully subnetted (90+ containers), so the subnet is set explicitly in the
+compose file instead of being auto-allocated; override it with
+`LAB_SUBNET=<cidr>` in `lab/.env` if the lab moves to another host.
+
 ## What this lab is NOT
 
 - **No OdooClaw gateway per version**: each `odooclaw-live` image is
