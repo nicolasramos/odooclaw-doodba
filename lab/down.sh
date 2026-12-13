@@ -37,10 +37,21 @@ fi
 
 for V in $VERSIONS; do
   echo "=== oclab$V down$([ "$PURGE" = 1 ] && echo ' (purge: volumes removed)') ==="
+  docker compose --profile "$V" down --remove-orphans 2>&1 | tail -5 || true
   if [ "$PURGE" = 1 ]; then
-    docker compose --profile "$V" down -v --remove-orphans 2>&1 | tail -5 || true
-  else
-    docker compose --profile "$V" down --remove-orphans 2>&1 | tail -5 || true
+    # Remove THIS version's volume explicitly instead of `compose down -v`:
+    # -v removes every named volume declared in the file, which would also
+    # destroy the databases of the other profiles (e.g. purging 16 would
+    # wipe oclab_oclab17-data / oclab_oclab19-data). The filter matches the
+    # compose-project-prefixed name (oclab_oclabXX-data) whatever the prefix.
+    VOL="$(docker volume ls -q --filter "name=oclab${V}-data" | head -1)"
+    if [ -n "$VOL" ]; then
+      docker volume rm "$VOL" >/dev/null 2>&1 \
+        && echo "volume $VOL removed" \
+        || echo "note: could not remove volume $VOL (in use?)"
+    else
+      echo "note: no volume matching oclab${V}-data found"
+    fi
   fi
 done
 

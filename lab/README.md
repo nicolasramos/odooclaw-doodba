@@ -67,11 +67,13 @@ lab/verify.sh         # check criteria C1-C6, C8, C10, C11 with measured numbers
 lab/verify.sh 19      # same, only for version 19
 ```
 
-`up.sh` is idempotent: if the lab modules are already installed in
-database `oclabXX` it skips init/post-install and only makes sure the web
-server is up (an empty database created by `POSTGRES_DB` on a fresh volume
-does not count as installed). Installations always run one version at a
-time (4 vCPU host).
+`up.sh` is idempotent: it skips the module installation when the lab
+modules are already in `oclabXX`, and skips the post-install configuration
+when its marker (`oclab.lab_post_install` system parameter, set by
+`post_install.py` as its last step) is present; an empty database created
+by `POSTGRES_DB` on a fresh volume counts as neither. Re-running after a
+failed post-install redoes only the post step. Installations always run
+one version at a time (4 vCPU host).
 
 Reset one environment from scratch:
 
@@ -107,11 +109,13 @@ df -h /
 
 ## Network
 
-All lab containers share one bridge network (`oclab-net`, subnet
-`10.66.0.0/24` by default). The test host's docker address pools are
-fully subnetted (90+ containers), so the subnet is set explicitly in the
-compose file instead of being auto-allocated; override it with
-`LAB_SUBNET=<cidr>` in `lab/.env` if the lab moves to another host.
+Each version has its own bridge network (`oclab16-net`, `oclab17-net`,
+`oclab19-net`; subnets `10.66.16.0/24`, `10.66.17.0/24`, `10.66.19.0/24`
+by default), so stopping or purging one environment never touches the
+others. The test host's docker address pools are fully subnetted (90+
+containers), so the subnets are set explicitly instead of being
+auto-allocated; override with `LAB_SUBNET_16/17/19=<cidr>` in `lab/.env`
+if the lab moves to another host.
 
 ## What this lab is NOT
 

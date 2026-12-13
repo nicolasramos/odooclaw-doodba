@@ -16,9 +16,12 @@
 #      acceptance criterion C11);
 #   3. checks free disk space (aborts below MIN_FREE_GB);
 #   4. starts postgres and waits for it to be healthy;
-#   5. if the database does not exist yet: runs the one-shot module
-#      installation (oclabXX-init) and the post-install configuration
-#      (oclabXX-post, Spanish chart of accounts + demo invoice check);
+#   5. if the environment is not fully installed yet: runs the one-shot
+#      module installation (oclabXX-init) when the lab modules are
+#      missing, and the post-install configuration (oclabXX-post,
+#      Spanish chart of accounts + invoice check) when its marker
+#      (oclab.lab_post_install) is absent. Either step alone can be
+#      redone without touching the other;
 #   6. starts the long-running web server (oclabXX-odoo) and waits for
 #      HTTP 200 on its port.
 set -euo pipefail
@@ -83,7 +86,7 @@ free_gb() {
   df -BG --output=avail / 2>/dev/null | tail -1 | tr -dc '0-9' || echo 0
 }
 
-db_exists() { # db_exists <version> — true only when Odoo actually installed the lab
+init_done() { # init_done <version> — true when Odoo actually installed the lab
   # NOTE: the postgres service creates an EMPTY database oclabXX on first
   # start (POSTGRES_DB), so checking pg_database alone is not enough: a
   # fresh volume would look "already present" and init would be skipped,
@@ -93,6 +96,16 @@ db_exists() { # db_exists <version> — true only when Odoo actually installed t
   docker exec "oclab$1-pg" psql -U odoo -d "oclab$1" -tAc \
     "select count(*) from ir_module_module where state='installed' and name in ('odooclaw_mcp','mail_bot_odooclaw')" \
     2>/dev/null | grep -qx 2
+}
+
+post_done() { # post_done <version> — true when the post-install marker is set
+  # post_install.py sets oclab.lab_post_install=done as its last step, so a
+  # re-run after a FAILED post-install redoes only the post step instead of
+  # skipping it (modules installed + chart/invoice missing must not pass).
+  docker ps -q -f "name=^oclab$1-pg$" | grep -q . || return 1
+  docker exec "oclab$1-pg" psql -U odoo -d "oclab$1" -tAc \
+    "select value from ir_config_parameter where key = 'oclab.lab_post_install'" \
+    2>/dev/null | grep -qx done
 }
 
 wait_pg_healthy() { # wait_pg_healthy <version>
@@ -151,24 +164,32 @@ for V in $VERSIONS; do
   docker compose --profile "$V" up -d "oclab$V-pg" >/dev/null
   wait_pg_healthy "$V"
 
-  if db_exists "$V"; then
-    echo "database oclab$V already present: skipping init/post-install (idempotent)"
+  if init_done "$V" && post_done "$V"; then
+    echo "oclab$V fully installed (modules + post-install marker): skipping init/post (idempotent)"
   else
     F="$(free_gb)"
     if [ "${F:-0}" -lt "$MIN_FREE_GB" ]; then
       echo "ABORT: only ${F}GB free on / before installing oclab$V." >&2
       exit 1
     fi
-    docker rm -f "oclab$V-init" "oclab$V-post" >/dev/null 2>&1 || true
-    echo "installing modules on oclab$V (several minutes; follow with: docker logs -f oclab$V-init)"
-    docker compose --profile "$V" up -d "oclab$V-init" >/dev/null
-    RC="$(wait_container_exit "oclab$V-init" "$INIT_TIMEOUT_S")" || exit 1
-    if [ "$RC" != "0" ]; then
-      echo "ERROR: oclab$V-init exited with code $RC; last log lines:" >&2
-      docker logs --tail 40 "oclab$V-init" 2>&1 | tail -40 >&2
-      exit 1
+    if init_done "$V"; then
+      # Modules are in but the post-install marker is missing (e.g. a failed
+      # oclabXX-post run): redo only the post step. The init container must
+      # stay — the post service depends on it having completed successfully.
+      docker rm -f "oclab$V-post" >/dev/null 2>&1 || true
+      echo "oclab$V modules already installed: running only the post-install configuration"
+    else
+      docker rm -f "oclab$V-init" "oclab$V-post" >/dev/null 2>&1 || true
+      echo "installing modules on oclab$V (several minutes; follow with: docker logs -f oclab$V-init)"
+      docker compose --profile "$V" up -d "oclab$V-init" >/dev/null
+      RC="$(wait_container_exit "oclab$V-init" "$INIT_TIMEOUT_S")" || exit 1
+      if [ "$RC" != "0" ]; then
+        echo "ERROR: oclab$V-init exited with code $RC; last log lines:" >&2
+        docker logs --tail 40 "oclab$V-init" 2>&1 | tail -40 >&2
+        exit 1
+      fi
+      echo "oclab$V-init finished OK"
     fi
-    echo "oclab$V-init finished OK"
     docker compose --profile "$V" up -d "oclab$V-post" >/dev/null
     RC="$(wait_container_exit "oclab$V-post" "$POST_TIMEOUT_S")" || exit 1
     if [ "$RC" != "0" ]; then
