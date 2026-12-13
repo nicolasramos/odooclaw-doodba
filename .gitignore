@@ -33,6 +33,7 @@
 # Local credentials and secrets
 **/.env
 **/.env.*
+!lab/.env.example
 **/*credentials*.json
 **/*token*
 !/odooclaw/pkg/auth/token.go
