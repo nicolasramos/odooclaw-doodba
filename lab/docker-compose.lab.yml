@@ -34,6 +34,8 @@ services:
     image: postgres:16
     container_name: oclab16-pg
     profiles: ["16"]
+    networks:
+      - oclab16
     restart: unless-stopped
     environment:
       POSTGRES_DB: oclab16
@@ -52,6 +54,8 @@ services:
     image: odoo:16.0
     container_name: oclab16-init
     profiles: ["16"]
+    networks:
+      - oclab16
     restart: "no"
     depends_on:
       oclab16-pg:
@@ -76,6 +80,8 @@ services:
     image: odoo:16.0
     container_name: oclab16-post
     profiles: ["16"]
+    networks:
+      - oclab16
     restart: "no"
     entrypoint: ["python3"]
     depends_on:
@@ -99,6 +105,8 @@ services:
     image: odoo:16.0
     container_name: oclab16-odoo
     profiles: ["16"]
+    networks:
+      - oclab16
     restart: unless-stopped
     depends_on:
       oclab16-pg:
@@ -125,6 +133,8 @@ services:
     image: postgres:16
     container_name: oclab17-pg
     profiles: ["17"]
+    networks:
+      - oclab17
     restart: unless-stopped
     environment:
       POSTGRES_DB: oclab17
@@ -143,6 +153,8 @@ services:
     image: odoo:17.0
     container_name: oclab17-init
     profiles: ["17"]
+    networks:
+      - oclab17
     restart: "no"
     depends_on:
       oclab17-pg:
@@ -167,6 +179,8 @@ services:
     image: odoo:17.0
     container_name: oclab17-post
     profiles: ["17"]
+    networks:
+      - oclab17
     restart: "no"
     entrypoint: ["python3"]
     depends_on:
@@ -190,6 +204,8 @@ services:
     image: odoo:17.0
     container_name: oclab17-odoo
     profiles: ["17"]
+    networks:
+      - oclab17
     restart: unless-stopped
     depends_on:
       oclab17-pg:
@@ -216,6 +232,8 @@ services:
     image: postgres:16
     container_name: oclab19-pg
     profiles: ["19"]
+    networks:
+      - oclab19
     restart: unless-stopped
     environment:
       POSTGRES_DB: oclab19
@@ -234,6 +252,8 @@ services:
     image: odoo:19.0
     container_name: oclab19-init
     profiles: ["19"]
+    networks:
+      - oclab19
     restart: "no"
     depends_on:
       oclab19-pg:
@@ -258,6 +278,8 @@ services:
     image: odoo:19.0
     container_name: oclab19-post
     profiles: ["19"]
+    networks:
+      - oclab19
     restart: "no"
     entrypoint: ["python3"]
     depends_on:
@@ -281,6 +303,8 @@ services:
     image: odoo:19.0
     container_name: oclab19-odoo
     profiles: ["19"]
+    networks:
+      - oclab19
     restart: unless-stopped
     depends_on:
       oclab19-pg:
@@ -306,15 +330,29 @@ volumes:
   oclab17-data:
   oclab19-data:
 
+# One bridge network per version, so stopping or purging one environment
+# (down.sh --purge) never touches the networks of the others. The test
+# host's docker address pools are fully subnetted (90+ containers: every
+# 172.18-31/16 and 192.168.x/20 in use), so automatic allocation fails
+# and the subnets are set explicitly. 10.66.x is free on mini-7192 (no
+# 10.x host route, no docker network). Override with LAB_SUBNET_16/17/19
+# in lab/.env if the lab moves to another host.
 networks:
-  default:
-    name: oclab-net
+  oclab16:
+    name: oclab16-net
     ipam:
       driver: default
       config:
-        # mini-7192 runs 90+ containers and its docker address pools are
-        # fully subnetted (every 172.18-31/16 and 192.168.x/20 is taken),
-        # so automatic allocation fails. 10.66.0.0/24 is free there (no
-        # 10.x host route, no docker network). Override with LAB_SUBNET if
-        # the lab moves to another host.
-        - subnet: ${LAB_SUBNET:-10.66.0.0/24}
+        - subnet: ${LAB_SUBNET_16:-10.66.16.0/24}
+  oclab17:
+    name: oclab17-net
+    ipam:
+      driver: default
+      config:
+        - subnet: ${LAB_SUBNET_17:-10.66.17.0/24}
+  oclab19:
+    name: oclab19-net
+    ipam:
+      driver: default
+      config:
+        - subnet: ${LAB_SUBNET_19:-10.66.19.0/24}
