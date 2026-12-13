@@ -29,6 +29,11 @@ import time
 import traceback
 
 import odoo
+# Explicit submodule imports: on Odoo 19 a bare `import odoo` does not load
+# odoo.api or odoo.modules.registry (AttributeError: module 'odoo' has no
+# attribute 'api', measured on oclab19-post). Harmless no-ops on 16/17.
+import odoo.api
+import odoo.modules.registry
 from odoo.tools import config
 
 # Spanish chart template code used by Odoo 17/19 (l10n_es/models/template_es_pymes.py).
