@@ -273,6 +273,12 @@ services:
       - -i
       - odooclaw_mcp,mail_bot_odooclaw,mail_bot_odooclaw_account,mail_bot_odooclaw_crm,mail_bot_odooclaw_expense,mail_bot_odooclaw_fleet,mail_bot_odooclaw_helpdesk,mail_bot_odooclaw_hr,mail_bot_odooclaw_knowledge,mail_bot_odooclaw_project,mail_bot_odooclaw_purchase,mail_bot_odooclaw_sale,mail_bot_odooclaw_stock,account,l10n_es,sale_management,purchase,stock,crm,hr,project,hr_expense,fleet,helpdesk_mgmt,document_knowledge
       - --stop-after-init
+      # Odoo 19 changed the demo-data default to OFF (verified in odoo:19.0
+      # tools/config.py: without_demo defaults to None; the --with-demo flag
+      # exists ONLY in 19 — grep count is 0 in odoo:16.0/17.0 images, where
+      # demo is on by default). Without it the DB installs clean but carries no
+      # partners/products/invoices, failing verify C5.
+      - --with-demo
 
   oclab19-post:
     image: odoo:19.0
