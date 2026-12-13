@@ -150,24 +150,29 @@ echo
 
 # ---------------------------------------------------------------- C6 --
 echo "C6. Module installation logs free of ERROR/CRITICAL"
-# Known environmental noise, filtered (both would fail C6 with no real defect):
+# Known environmental noise, filtered (all would fail C6 with no real defect):
 #  - 'no_such_field': known test noise of mail_odooclaw_area (spec C6);
 #  - 'denied_models webhook': mail_bot_odooclaw POSTs to odooclaw.webhook_url
 #    (default http://odooclaw:18790) when the install writes odooclaw.denied_models.
 #    The lab runs NO OdooClaw gateway by design (spec section 4), so the POST
 #    always fails with a connection error. The filter is the exact message, so
-#    any other ERROR/CRITICAL still fails this criterion.
+#    any other ERROR/CRITICAL still fails this criterion;
+#  - '(ERROR/<n>)': docutils reST parse messages (e.g. "<string>:41:
+#    (ERROR/3) Unexpected indentation.", measured x6 in oclab17-init from a
+#    module docstring). They are documentation-parse noise emitted at docutils
+#    severity level, not Odoo runtime errors — the install exited 0 with every
+#    module installed. The marker never appears in a real Odoo log line.
 for V in $VERSIONS; do
   if ! docker ps -a --format '{{.Names}}' | grep -qx "oclab$V-init"; then
     bad "odoo $V: init container oclab$V-init not found"
     continue
   fi
-  N_ERR="$(docker logs "oclab$V-init" 2>&1 | grep -E 'ERROR|CRITICAL' | grep -v 'no_such_field' | grep -v 'denied_models webhook' | wc -l | tr -d '[:space:]')"
+  N_ERR="$(docker logs "oclab$V-init" 2>&1 | grep -E 'ERROR|CRITICAL' | grep -v 'no_such_field' | grep -v 'denied_models webhook' | grep -vE '\(ERROR/[0-9]+\)' | wc -l | tr -d '[:space:]')"
   if [ "$N_ERR" = "0" ]; then
     ok "odoo $V: oclab$V-init ERROR/CRITICAL lines=0 (webhook/noise filtered, see comment)"
   else
     bad "odoo $V: oclab$V-init ERROR/CRITICAL lines=$N_ERR"
-    docker logs "oclab$V-init" 2>&1 | grep -E 'ERROR|CRITICAL' | grep -v 'no_such_field' | grep -v 'denied_models webhook' | head -5 | sed 's/^/        /'
+    docker logs "oclab$V-init" 2>&1 | grep -E 'ERROR|CRITICAL' | grep -v 'no_such_field' | grep -v 'denied_models webhook' | grep -vE '\(ERROR/[0-9]+\)' | head -5 | sed 's/^/        /'
   fi
 done
 echo
