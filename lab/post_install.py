@@ -123,6 +123,26 @@ def main():
                     from odoo.addons.base.models.ir_model import (
                         MODULE_UNINSTALL_FLAG,
                     )
+                    # Measured blocker on oclab17 (odoo 17.0): the wipe
+                    # deletes the company's journals, which cascades to
+                    # account_payment_method_line; hr_expense_sheet rows hold
+                    # a RESTRICT fk to those lines (payment_method_line_id),
+                    # so the company's demo expense sheets must go first.
+                    # Everything else referencing the wipe targets is either
+                    # set-null (auto-cleared: sale_order, bank statements,
+                    # stock locations, res.company fields) or deleted earlier
+                    # in the loader's own order (moves, fiscal positions).
+                    sheets = env["hr.expense.sheet"].sudo().with_context(
+                        active_test=False
+                    ).search([("company_id", "child_of", company.id)])
+                    if sheets:
+                        sheets.with_context(
+                            {MODULE_UNINSTALL_FLAG: True}
+                        ).unlink()
+                        print(
+                            "post_install: removed %s expense sheets of company %s (FK blocker for the journal wipe)"
+                            % (len(sheets), company.id)
+                        )
                     moves = env["account.move"].sudo().with_context(
                         active_test=False
                     ).search([("company_id", "child_of", company.id)])
